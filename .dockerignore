@@ -1,0 +1,9 @@
+.git
+.gitignore
+*.pyc
+__pycache__
+.spark_api_key
+*.key
+.env
+sparkctl.py.bak*
+engines-64190494.tar.gz

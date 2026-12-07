@@ -1,0 +1,13 @@
+# Harvested overlay image: layers pre-compiled sm_121 engines from instance 64190494
+# (qwen4exp-tabby, kyojin-main + prebuilt exllamav3_ext.so, maya, tabbyAPI, recipes)
+# onto the clean spark-ephemeral base image without copying any keys, .env, or weights.
+ARG BASE_IMAGE=ghcr.io/rc6962/spark-ephemeral:base
+FROM ${BASE_IMAGE}
+
+ENV SPARK_IMAGE_FLAVOR=harvested
+
+# Expected inside build context: engines-64190494.tar.gz containing engines/ and recipes/
+COPY engines-64190494.tar.gz /tmp/engines-64190494.tar.gz
+RUN tar -xzf /tmp/engines-64190494.tar.gz -C /opt/spark/ \
+ && rm -f /tmp/engines-64190494.tar.gz \
+ && find /opt/spark -name '.vllm_api_key' -o -name '.env' -o -name '*.key' -delete 2>/dev/null || true

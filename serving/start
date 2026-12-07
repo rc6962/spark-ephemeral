@@ -1,0 +1,268 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+STATE_DIR="${SPARK_STATE_DIR:-/workspace/.spark-router-serving}"
+if [ -f "$STATE_DIR/drained" ]; then
+  echo "drained sentinel present; staying idle until /swap"
+  exit 0
+fi
+
+# Source persistent environment
+set -a
+[ -f /workspace/.env ] && source /workspace/.env
+set +a
+
+PY_BIN="/venv/main/bin/python"
+[ -x "$PY_BIN" ] || PY_BIN="python3"
+
+if [ -f /workspace/evict.py ]; then
+  "$PY_BIN" /workspace/evict.py /workspace/models >/dev/null 2>&1 || true
+elif [ -f /opt/spark/serving/evict.py ]; then
+  "$PY_BIN" /opt/spark/serving/evict.py /workspace/models >/dev/null 2>&1 || true
+fi
+
+RAW_MODEL="$(tr -d ' \n\r' < "$STATE_DIR/model")"
+ROLE="${SPARK_ROLE:-primary}"
+PORT="${SPARK_PORT:-18000}"
+
+# Resolve co-resident profiles
+if [[ "$RAW_MODEL" == co:* ]]; then
+  PAIR="${RAW_MODEL#co:}"
+  M1="${PAIR%%+*}"
+  M2="${PAIR#*+}"
+  if [ "$ROLE" = "secondary" ]; then
+    MODEL="$M2"
+    [ "$PORT" = "18000" ] && PORT=18002
+    CO_RES=1
+  else
+    MODEL="$M1"
+    [ "$PORT" = "18000" ] && PORT=18001
+    CO_RES=1
+  fi
+else
+  MODEL="${SPARK_MODEL:-$RAW_MODEL}"
+  CO_RES=0
+fi
+
+KEY="$(cat /workspace/.vllm_api_key)"
+[[ ${#KEY} -ge 16 ]]
+
+find_llama_bin() {
+  local name="$1"
+  for cand in \
+    "/opt/spark/engines/llama.cpp/build/bin/$name" \
+    "/workspace/engines/llama.cpp/build/bin/$name" \
+    "/workspace/llama/llama-b12924/$name" \
+    "$(command -v "$name" 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_first_gguf() {
+  local dir="$1"
+  local f=""
+  f="$(find "$dir" -maxdepth 3 -type f -name '*-00001-of-*.gguf' ! -iname '*engram*' 2>/dev/null | sort | head -n 1 || true)"
+  if [ -z "$f" ]; then
+    f="$(find "$dir" -maxdepth 3 -type f -name '*.gguf' ! -iname '*engram*' ! -iname '*draft*' 2>/dev/null | sort | head -n 1 || true)"
+  fi
+  echo "$f"
+}
+
+resolve_engine_dir() {
+  local name="$1"
+  if [ -d "/workspace/engines/$name" ]; then
+    echo "/workspace/engines/$name"
+  elif [ -d "/opt/spark/engines/$name" ]; then
+    echo "/opt/spark/engines/$name"
+  else
+    echo "/workspace/engines/$name"
+  fi
+}
+
+resolve_recipes_dir() {
+  if [ -d "/workspace/recipes" ]; then
+    echo "/workspace/recipes"
+  elif [ -d "/opt/spark/recipes" ]; then
+    echo "/opt/spark/recipes"
+  else
+    echo "/workspace/recipes"
+  fi
+}
+
+case "$MODEL" in
+  qwen27)
+    cd /workspace
+    source /venv/main/bin/activate
+    export HF_HOME=/workspace/.hf_home HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    export VLLM_CACHE_ROOT=/workspace/.vllm_cache TORCHINDUCTOR_CACHE_DIR=/workspace/.cache/torchinductor TRITON_CACHE_DIR=/workspace/.cache/triton
+    export VLLM_API_KEY="$KEY"
+    UTIL="${QWEN27_UTIL:-0.45}"
+    [ "$CO_RES" = "1" ] && UTIL="${QWEN27_CO_UTIL:-0.22}"
+    exec /venv/main/bin/vllm serve /workspace/models/qwen38-27b-ablit-nvfp4 \
+      --served-model-name qwen3.8-27b-ablit --host 127.0.0.1 --port "$PORT" \
+      --load-format fastsafetensors \
+      --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8, 16]}' \
+      --distributed-executor-backend mp --enable-sleep-mode \
+      --max-model-len 131072 --kv-cache-dtype fp8 \
+      --gpu-memory-utilization "$UTIL" --max-num-seqs 8 --max-num-batched-tokens 8192 \
+      --enable-prefix-caching --enable-chunked-prefill --language-model-only \
+      --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
+      --trust-remote-code
+    ;;
+  nemo)
+    cd /workspace
+    source /venv/main/bin/activate
+    export HF_HOME=/workspace/.hf_home HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    export VLLM_CACHE_ROOT=/workspace/.vllm_cache TORCHINDUCTOR_CACHE_DIR=/workspace/.cache/torchinductor TRITON_CACHE_DIR=/workspace/.cache/triton
+    export VLLM_API_KEY="$KEY"
+    export VLLM_USE_FLASHINFER_MOE_FP4=1 VLLM_NVFP4_GEMM_BACKEND=marlin
+    UTIL="${NEMO_UTIL:-0.72}"
+    CTX="${NEMO_CTX:-131072}"
+    [ "$CO_RES" = "1" ] && UTIL="${NEMO_CO_UTIL:-0.60}" && CTX="${NEMO_CO_CTX:-32768}"
+    exec /venv/main/bin/vllm serve /workspace/models/nemotron-nvfp4 \
+      --served-model-name nemotron-3.5-super-vl --host 127.0.0.1 --port "$PORT" \
+      --load-format fastsafetensors \
+      --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8, 16]}' \
+      --distributed-executor-backend mp --enable-sleep-mode \
+      --trust-remote-code --max-model-len "$CTX" \
+      --gpu-memory-utilization "$UTIL" --kv-cache-dtype fp8 \
+      --mamba_ssm_cache_dtype float32 \
+      --max-num-seqs 16 --max-num-batched-tokens 4096 \
+      --enable-prefix-caching --enable-chunked-prefill \
+      --tool-call-parser qwen3_coder --reasoning-parser nemotron_v3 \
+      --enable-auto-tool-choice
+    ;;
+  fnext)
+    RECIPES_DIR="$(resolve_recipes_dir)"
+    RECIPE_HOME="$(resolve_engine_dir qwen4exp-tabby)"
+    cd "$RECIPES_DIR/qwen4exp"
+    export RECIPE_HOME
+    export VENV="$RECIPE_HOME/venv" EXL3_SRC="$RECIPE_HOME/exllamav3" TABBY_DIR="$RECIPE_HOME/tabbyAPI"
+    export STATE_DIR="$RECIPE_HOME/state-${ROLE}"
+    export TORCH_CUDA_ARCH_LIST="12.1"
+    export EXL3_LOAD_DEVICE=cuda:0 EXL3_KEEP_PAGE_CACHE=0
+    if [ "$CO_RES" = "1" ]; then
+      export CACHE_SIZE="${FNEXT_CO_CACHE_SIZE:-262144}"
+    fi
+    exec env PROFILE=concurrent NGRAM_RAM=false MODEL_DIR=/workspace/models/fnext-unc-exl3 \
+      HOST=127.0.0.1 PORT="$PORT" SERVED_NAME=qwen3.8-flash-next-unc DISABLE_AUTH=true \
+      bash "$RECIPES_DIR/qwen4exp/exllamav3-tabby/serve.sh"
+    ;;
+  mimo|mimo-batch2)
+    KYOJIN_DIR="$(resolve_engine_dir kyojin-main)"
+    TABBY_ENG_DIR="$(resolve_engine_dir tabbyAPI)"
+    cd "$KYOJIN_DIR"
+    export PATH="$KYOJIN_DIR/venv/bin:$PATH"
+    export TORCH_EXTENSIONS_DIR="$KYOJIN_DIR/.torch_extensions"
+    export TORCH_CUDA_ARCH_LIST="12.1"
+    NVIDIA_PKG="$KYOJIN_DIR/venv/lib/python3.12/site-packages/nvidia"
+    if [ -d "$NVIDIA_PKG" ]; then
+      INC_PATHS="$(ls -d "$NVIDIA_PKG"/*/include 2>/dev/null | tr '\n' ':' || true)"
+      LIB_PATHS="$(ls -d "$NVIDIA_PKG"/*/lib 2>/dev/null | tr '\n' ':' || true)"
+      export CPATH="${INC_PATHS}${CPATH:-}"
+      export CPLUS_INCLUDE_PATH="${INC_PATHS}${CPLUS_INCLUDE_PATH:-}"
+      export LD_LIBRARY_PATH="${LIB_PATHS}${LD_LIBRARY_PATH:-}"
+    fi
+    export EXL3_LOAD_DEVICE=cuda:0 EXL3_KEEP_PAGE_CACHE=0
+    B=1; [[ "$MODEL" == "mimo-batch2" ]] && B=2
+    exec env TABBY_DIR="$TABBY_ENG_DIR" \
+      HOST=127.0.0.1 PORT="$PORT" API_KEY="$KEY" FOREGROUND=1 DISABLE_AUTH=1 \
+      DRAFT_DIR=/workspace/models/mimo26-unc-exl3/drafter DYNAMIC_DRAFT=1 \
+      MAX_BATCH_SIZE=$B MAX_SEQ_LEN=131072 CACHE_MODE=Q8 \
+      bash "$KYOJIN_DIR/examples/mimo_v2_6/serve.sh" /workspace/models/mimo26-unc-exl3
+    ;;
+  glm)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/glm53-q2xl)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/glm53-q2xl" >&2; exit 3; }
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias glm-5.3-flash-unc \
+      --host 127.0.0.1 --port "$PORT" \
+      -ngl 99 -lm mmap -c 65536 -np 1 -b 2048 -ub 1024 \
+      --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      --api-key "$KEY"
+    ;;
+  qwen4-gguf)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/qwen4-gguf)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/qwen4-gguf" >&2; exit 3; }
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias qwen4-35b-a3b-ablit \
+      --host 127.0.0.1 --port "$PORT" \
+      -ngl 999 -lm mmap -c 65536 -np 4 -b 2048 -ub 1024 \
+      --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      --api-key "$KEY"
+    ;;
+  ds1017-staccs)
+    DS4_DIR="$(resolve_engine_dir ds4)"
+    DS4_BIN=""
+    for cand in "$DS4_DIR/build/bin/ds4-server" "$DS4_DIR/build/ds4" "$DS4_DIR/ds4" "$(command -v ds4 2>/dev/null || true)"; do
+      if [ -n "$cand" ] && [ -x "$cand" ]; then
+        DS4_BIN="$cand"
+        break
+      fi
+    done
+    [ -n "$DS4_BIN" ] || { echo "ds4 binary not found in $DS4_DIR" >&2; exit 3; }
+    MODEL_FILE="$(find_first_gguf /workspace/models/ds1017-staccs)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/ds1017-staccs" >&2; exit 3; }
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$DS4_BIN" --model "$MODEL_FILE" --host 127.0.0.1 --port "$PORT" --api-key "$KEY"
+    ;;
+  glm53-full|ds1017-abiray|ds1017-atomic)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    if [ "$MODEL" = "glm53-full" ]; then
+      MDIR="/workspace/models/glm53-full-iq1s"
+      ALIAS="glm-5.3-full-ablit"
+    elif [ "$MODEL" = "ds1017-abiray" ]; then
+      MDIR="/workspace/models/ds1017-abiray"
+      ALIAS="deepseek-v4.1-1017-abiray"
+    else
+      MDIR="/workspace/models/ds1017-atomic"
+      ALIAS="deepseek-v4.1-1017-atomic"
+    fi
+    MODEL_FILE="$(find_first_gguf "$MDIR")"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in $MDIR" >&2; exit 3; }
+    RPC_PEERS="${SPARK_RPC_PEERS:-}"
+    if [ -z "$RPC_PEERS" ] && [ -f "$STATE_DIR/rpc_peers" ]; then
+      RPC_PEERS="$(tr -d ' \n\r' < "$STATE_DIR/rpc_peers")"
+    fi
+    RPC_ARGS=()
+    if [ -n "$RPC_PEERS" ]; then
+      RPC_ARGS=(--rpc "$RPC_PEERS")
+    fi
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias "$ALIAS" \
+      "${RPC_ARGS[@]}" \
+      --host 127.0.0.1 --port "$PORT" \
+      -ngl 999 -lm mmap -c 32768 -np 2 -b 2048 -ub 1024 \
+      --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      --api-key "$KEY"
+    ;;
+  rpc-worker)
+    RPC_BIN="$(find_llama_bin rpc-server)"
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$RPC_BIN" -H 0.0.0.0 -p "${SPARK_RPC_PORT:-50052}"
+    ;;
+  hy4)
+    MAYA_DIR="$(resolve_engine_dir maya)"
+    cd "$MAYA_DIR"
+    exec env KEY_FILE=/workspace/.vllm_api_key \
+      "$PY_BIN" -m serve.server --engine maya --config "$MAYA_DIR/hy4f-spark.json" \
+      --host 127.0.0.1 --port "$PORT"
+    ;;
+  *)
+    echo "unknown model: $MODEL" >&2
+    exit 2
+    ;;
+esac

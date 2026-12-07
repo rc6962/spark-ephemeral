@@ -1,0 +1,138 @@
+{
+  "qwen27": {
+    "repo": "sakamakismile/Huihui-Qwen3.8-27B-abliterated-NVFP4",
+    "dir": "/workspace/models/qwen38-27b-ablit-nvfp4",
+    "size_gb": 20,
+    "disk_min_gb": 100,
+    "floor_gb": 35,
+    "nodes": 1,
+    "engine": "vllm",
+    "served_name": "qwen3.8-27b-ablit"
+  },
+  "nemo": {
+    "repo": "armin1/Nemotron-3.5-Super-VL-120B-A12B-NVFP4-abliterated",
+    "dir": "/workspace/models/nemotron-nvfp4",
+    "size_gb": 70,
+    "disk_min_gb": 150,
+    "floor_gb": 80,
+    "nodes": 1,
+    "engine": "vllm",
+    "served_name": "nemotron-3.5-super-vl"
+  },
+  "fnext": {
+    "repo": "Lygodactylus/Qwen3.8-Flash-Next-Uncensored-exl3-3bpw",
+    "dir": "/workspace/models/fnext-unc-exl3",
+    "size_gb": 68,
+    "disk_min_gb": 150,
+    "floor_gb": 65,
+    "nodes": 1,
+    "engine": "qwen4exp-tabby",
+    "served_name": "qwen3.8-flash-next-unc"
+  },
+  "mimo": {
+    "repo": "yamz-labs/MiMo-V2.6-Flash-MOPD-EXL3-Yamz-Uncensored",
+    "dir": "/workspace/models/mimo26-unc-exl3",
+    "size_gb": 99,
+    "disk_min_gb": 180,
+    "floor_gb": 100,
+    "nodes": 1,
+    "engine": "kyojin",
+    "served_name": "mimo-v2.6-flash-unc"
+  },
+  "mimo-batch2": {
+    "repo": "yamz-labs/MiMo-V2.6-Flash-MOPD-EXL3-Yamz-Uncensored",
+    "dir": "/workspace/models/mimo26-unc-exl3",
+    "size_gb": 99,
+    "disk_min_gb": 180,
+    "floor_gb": 102,
+    "nodes": 1,
+    "engine": "kyojin",
+    "served_name": "mimo-v2.6-flash-unc"
+  },
+  "hy4": {
+    "repo": "alesha-pro/Hy4-flash-Uncensored-GGUF",
+    "allow_patterns": ["*Hy4-flash-IQ2_XXS*", "*.json", "*.jinja"],
+    "dir": "/workspace/models/hy4-unc-gguf",
+    "size_gb": 108,
+    "disk_min_gb": 190,
+    "floor_gb": 60,
+    "nodes": 1,
+    "engine": "maya",
+    "served_name": "hy4-flash-unc"
+  },
+  "glm": {
+    "repo": "huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF",
+    "allow_patterns": ["UD-Q2_K_XL/*", "*.json"],
+    "dir": "/workspace/models/glm53-q2xl",
+    "size_gb": 102,
+    "disk_min_gb": 180,
+    "floor_gb": 100,
+    "nodes": 1,
+    "engine": "llama.cpp",
+    "served_name": "glm-5.3-flash-unc",
+    "gguf_glob": "UD-Q2_K_XL/*-00001-of-*.gguf"
+  },
+  "qwen4-gguf": {
+    "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
+    "allow_patterns": ["*Q4_K_XL*", "*.json"],
+    "dir": "/workspace/models/qwen4-gguf",
+    "size_gb": 25,
+    "disk_min_gb": 100,
+    "floor_gb": 40,
+    "nodes": 1,
+    "engine": "llama.cpp",
+    "served_name": "qwen4-35b-a3b-ablit"
+  },
+  "ds1017-staccs": {
+    "repo": "staccs/DeepSeek-V4.1-Flash-1017-abliterated-dealignai-lecore-vq11cal-GGUF",
+    "dir": "/workspace/models/ds1017-staccs",
+    "size_gb": 310,
+    "disk_min_gb": 400,
+    "floor_gb": 105,
+    "nodes": 1,
+    "engine": "ds4",
+    "served_name": "deepseek-v4.1-1017-ablit"
+  },
+  "co:qwen27+fnext": {
+    "components": ["qwen27", "fnext"],
+    "size_gb": 88,
+    "disk_min_gb": 170,
+    "floor_gb": 90,
+    "nodes": 1,
+    "engine": "co-res",
+    "served_name": "qwen3.8-27b-ablit,qwen3.8-flash-next-unc"
+  },
+  "glm53-full": {
+    "repo": "huihui-ai/Huihui-GLM-5.3-abliterated-GGUF",
+    "allow_patterns": ["UD-IQ1_S/*", "*.json"],
+    "dir": "/workspace/models/glm53-full-iq1s",
+    "size_gb": 217,
+    "disk_min_gb": 300,
+    "floor_gb": 95,
+    "nodes": 2,
+    "engine": "llama.cpp-rpc",
+    "served_name": "glm-5.3-full-ablit",
+    "gguf_glob": "UD-IQ1_S/*-00001-of-*.gguf"
+  },
+  "ds1017-abiray": {
+    "repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF",
+    "dir": "/workspace/models/ds1017-abiray",
+    "size_gb": 250,
+    "disk_min_gb": 340,
+    "floor_gb": 95,
+    "nodes": 2,
+    "engine": "llama.cpp-rpc",
+    "served_name": "deepseek-v4.1-1017-abiray"
+  },
+  "ds1017-atomic": {
+    "repo": "AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GGUF",
+    "allow_patterns": ["*3.58bpw-Q2_K*", "*engram*", "*Engram*", "*.json"],
+    "dir": "/workspace/models/ds1017-atomic",
+    "size_gb": 335,
+    "disk_min_gb": 420,
+    "floor_gb": 95,
+    "nodes": 2,
+    "engine": "llama.cpp-rpc",
+    "served_name": "deepseek-v4.1-1017-atomic"
+  }
+}
