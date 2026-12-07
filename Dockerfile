@@ -14,7 +14,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # 1. System tools & CUDA build headers (tolerant across CUDA 13.0 base tag variations)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       aria2 ca-certificates cmake curl git jq libcurl4-openssl-dev \
-      ninja-build procps util-linux \
+      libibverbs-dev librdmacm-dev ninja-build procps util-linux \
     && (apt-get install -y --no-install-recommends cuda-nvcc-13-0 libcublas-dev-13-0 libcurand-dev-13-0 || true) \
     && rm -rf /var/lib/apt/lists/*
 
@@ -28,7 +28,8 @@ RUN mkdir -p /opt/spark/engines /opt/spark/serving /opt/spark/bin /opt/spark/sup
       git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /opt/spark/engines/llama.cpp \
       && cmake -S /opt/spark/engines/llama.cpp -B /opt/spark/engines/llama.cpp/build -G Ninja \
            -DGGML_CUDA=ON -DGGML_RPC=ON -DCMAKE_CUDA_ARCHITECTURES="121" \
-           -DLLAMA_CURL=ON -DCMAKE_BUILD_TYPE=Release \
+           -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="armv8.2-a+dotprod+fp16+i8mm" \
+           -DCMAKE_BUILD_TYPE=Release \
       && cmake --build /opt/spark/engines/llama.cpp/build -j"$(nproc)" --target llama-server rpc-server \
       && rm -rf /opt/spark/engines/llama.cpp/.git; \
     fi

@@ -13,6 +13,7 @@ DEFAULT_INSTANCE_ID = os.environ.get("SPARK_INSTANCE_ID", "64190494")
 DEFAULT_IMAGE = os.environ.get("SPARK_IMAGE", "ghcr.io/rc6962/spark-ephemeral:latest")
 KEY_CACHE_FILE = os.path.expanduser("~/.spark_api_key")
 HF_TOKEN_FILE = os.path.expanduser("~/.cache/huggingface/token")
+HERMES_HF_TOKEN_FILE = os.path.expanduser("~/.hermes/.hf_token")
 EPHEMERAL_STATE_FILE = os.path.expanduser("~/.spark_ephemeral_state.json")
 
 _EMBEDDED_MODELS = {
@@ -123,8 +124,11 @@ def get_hf_token():
     tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
     if tok.strip():
         return tok.strip()
-    if os.path.exists(HF_TOKEN_FILE):
-        return open(HF_TOKEN_FILE, "r", encoding="utf-8").read().strip()
+    for path in (HF_TOKEN_FILE, HERMES_HF_TOKEN_FILE):
+        if os.path.exists(path):
+            val = open(path, "r", encoding="utf-8").read().strip()
+            if val:
+                return val
     return ""
 
 
