@@ -26,12 +26,16 @@ RUN /venv/main/bin/pip install --no-cache-dir --upgrade \
 # 3. Build llama.cpp (with CUDA sm_121 + RPC server for 2x Spark bursts)
 RUN mkdir -p /opt/spark/engines /opt/spark/serving /opt/spark/bin /opt/spark/supervisor \
  && if [ "$BUILD_LLAMA_CPP" = "1" ]; then \
-      git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /opt/spark/engines/llama.cpp \
+      ln -sf libcuda.so /usr/local/cuda/targets/sbsa-linux/lib/stubs/libcuda.so.1 \
+      && ([ -f /usr/local/cuda/targets/sbsa-linux/lib/stubs/libnvidia-ml.so ] && ln -sf libnvidia-ml.so /usr/local/cuda/targets/sbsa-linux/lib/stubs/libnvidia-ml.so.1 || true) \
+      && git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /opt/spark/engines/llama.cpp \
       && cmake -S /opt/spark/engines/llama.cpp -B /opt/spark/engines/llama.cpp/build -G Ninja \
            -DGGML_CUDA=ON -DGGML_RPC=ON -DCMAKE_CUDA_ARCHITECTURES="121" \
            -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="armv8.2-a+dotprod+fp16+i8mm" \
+           -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined" \
            -DCMAKE_BUILD_TYPE=Release \
       && cmake --build /opt/spark/engines/llama.cpp/build -j"$(nproc)" --target llama-server ggml-rpc-server \
+      && rm -f /usr/local/cuda/targets/sbsa-linux/lib/stubs/libcuda.so.1 /usr/local/cuda/targets/sbsa-linux/lib/stubs/libnvidia-ml.so.1 \
       && ln -sfn ggml-rpc-server /opt/spark/engines/llama.cpp/build/bin/rpc-server \
       && rm -rf /opt/spark/engines/llama.cpp/.git; \
     fi
