@@ -15,7 +15,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
       aria2 ca-certificates cmake curl git jq libcurl4-openssl-dev \
       libibverbs-dev librdmacm-dev ninja-build procps util-linux \
-    && (apt-get install -y --no-install-recommends cuda-nvcc-13-0 libcublas-dev-13-0 libcurand-dev-13-0 || true) \
+    && (apt-get install -y --no-install-recommends cuda-nvcc-13-0 libcublas-dev-13-0 libcurand-dev-13-0 cuda-nvml-dev-13-0 || apt-get install -y --no-install-recommends libnvidia-ml-dev || true) \
+    && (test -f /usr/local/cuda/include/nvml.h || test -f /usr/local/cuda/targets/sbsa-linux/include/nvml.h || test -f /usr/include/nvml.h) \
     && rm -rf /var/lib/apt/lists/*
 
 # 2. Fast HuggingFace download stack inside /venv/main
