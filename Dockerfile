@@ -30,7 +30,8 @@ RUN mkdir -p /opt/spark/engines /opt/spark/serving /opt/spark/bin /opt/spark/sup
            -DGGML_CUDA=ON -DGGML_RPC=ON -DCMAKE_CUDA_ARCHITECTURES="121" \
            -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH="armv8.2-a+dotprod+fp16+i8mm" \
            -DCMAKE_BUILD_TYPE=Release \
-      && cmake --build /opt/spark/engines/llama.cpp/build -j"$(nproc)" --target llama-server rpc-server \
+      && cmake --build /opt/spark/engines/llama.cpp/build -j"$(nproc)" --target llama-server ggml-rpc-server \
+      && ln -sfn ggml-rpc-server /opt/spark/engines/llama.cpp/build/bin/rpc-server \
       && rm -rf /opt/spark/engines/llama.cpp/.git; \
     fi
 

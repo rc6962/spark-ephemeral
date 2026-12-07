@@ -250,7 +250,7 @@ case "$MODEL" in
       --api-key "$KEY"
     ;;
   rpc-worker)
-    RPC_BIN="$(find_llama_bin rpc-server)"
+    RPC_BIN="$(find_llama_bin ggml-rpc-server || find_llama_bin rpc-server)"
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$RPC_BIN" -H 0.0.0.0 -p "${SPARK_RPC_PORT:-50052}"
     ;;
