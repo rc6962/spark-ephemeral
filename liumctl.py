@@ -2,6 +2,7 @@
 """Lium GPU lifecycle, model catalog, offer ranking & spark-swapd controller."""
 import argparse
 import json
+import math
 import os
 import pathlib
 import re
@@ -1340,11 +1341,16 @@ def cmd_offers(args):
     executors = lium_request("GET", "/executors")
     if not isinstance(executors, list):
         executors = executors.get("executors") or executors.get("data") or []
+    if args.min_dl is None:
+        min_dl, dl_total_gb, ready_min = auto_min_dl([args.model], args.ready_min)
+    else:
+        min_dl = float(args.min_dl)
+        _, dl_total_gb, ready_min = auto_min_dl([args.model], args.ready_min)
     ranked, warnings = rank_offers(
         executors,
         model_key=args.model,
         max_hr=args.max_hr,
-        min_dl=args.min_dl,
+        min_dl=min_dl,
         tier=args.tier,
         gpu_count=args.gpu_count,
     )
@@ -1358,7 +1364,7 @@ def cmd_offers(args):
         "engine": _model_engine(args.model, entry),
         "filters": {
             "max_hr": args.max_hr,
-            "min_dl": args.min_dl,
+            "min_dl": min_dl,
             "tier": args.tier,
             "gpu_count": args.gpu_count,
         },
@@ -1372,7 +1378,7 @@ def cmd_offers(args):
 
     print(
         f"Lium Offers for '{args.model}' (size={entry['size_gb']}GB, backbone={_model_backbone_gb(args.model, entry):.0f}GB, "
-        f"disk>={entry.get('disk_min_gb')}GB, hr<=${args.max_hr:.2f}, dl>={args.min_dl:.0f}Mbps, tier={args.tier}): "
+        f"disk>={entry.get('disk_min_gb')}GB, hr<=${args.max_hr:.2f}, dl>={min_dl:.0f}Mbps, tier={args.tier}): "
         f"{len(ranked)} match"
     )
     for w in warnings:
@@ -1404,6 +1410,25 @@ def cmd_ensure_template(args):
 
 DEFAULT_STARTER_MODEL = "qwen4-gguf"
 DEFAULT_PRELOAD_QUEUE = ["qwen27", "fnext-gguf", "ds1017-coder"]
+READY_TARGET_MIN = 10.0      # the whole download set must be on disk within this many minutes
+DL_EFFICIENCY = 0.85         # fraction of a node's listed line speed a pull is assumed to sustain
+
+
+def auto_min_dl(model_keys, ready_min=None):
+    """Listed download speed (Mbps) needed for every model in `model_keys` to land within `ready_min`.
+
+    Returns (min_dl_mbps, total_gb, minutes). Used instead of a fixed floor so a spawn's starter
+    model plus its background preload queue are all on disk inside the target window.
+    """
+    keys = []
+    for k in model_keys or []:
+        if k in MODELS and k not in keys:
+            keys.append(k)
+    total_gb = sum(float(MODELS[k].get("size_gb") or 0.0) for k in keys)
+    minutes = READY_TARGET_MIN if ready_min is None else float(ready_min)
+    if total_gb <= 0 or minutes <= 0:
+        return 0.0, total_gb, minutes
+    return round(total_gb * 8000.0 / (minutes * 60.0) / DL_EFFICIENCY, 1), total_gb, minutes
 
 
 def _resolve_preload_models(preload_arg, primary_model, final_health=None, selected_offer=None):
@@ -1469,6 +1494,22 @@ def cmd_spawn(args):
     preload_arg = args.preload if args.preload is not None else ("none" if explicit_model else "auto")
     if preload_arg and preload_arg.strip().lower() not in ("auto", "none"):
         _resolve_preload_models(preload_arg, model_key)
+    dl_keys = [model_key] + _resolve_preload_models(preload_arg, model_key)
+    needed_dl, dl_total_gb, dl_ready_min = auto_min_dl(dl_keys, args.ready_min)
+    if args.min_dl is not None:
+        min_dl = float(args.min_dl)
+        dl_floor_source = "explicit"
+    else:
+        min_dl = needed_dl
+        dl_floor_source = "auto"
+    download_plan = {
+        "models": dl_keys,
+        "total_gb": dl_total_gb,
+        "ready_target_min": dl_ready_min,
+        "needed_mbps": needed_dl,
+        "min_dl_mbps": min_dl,
+        "floor_source": dl_floor_source,
+    }
 
     me = lium_request("GET", "/users/me")
     balance = float(me.get("balance") or 0.0)
@@ -1507,7 +1548,7 @@ def cmd_spawn(args):
             executors,
             model_key=offer_model,
             max_hr=args.max_hr,
-            min_dl=args.min_dl,
+            min_dl=min_dl,
             tier=args.tier,
             gpu_count=args.gpu_count,
         )
@@ -1518,16 +1559,39 @@ def cmd_spawn(args):
                 executors,
                 model_key=model_key,
                 max_hr=args.max_hr,
-                min_dl=args.min_dl,
+                min_dl=min_dl,
                 tier=args.tier,
                 gpu_count=args.gpu_count,
             )
+        if not ranked and dl_floor_source == "auto":
+            # Strict ready target met nothing: name the closest qualifying node and its real time.
+            closest, _ = rank_offers(
+                executors, model_key=offer_model, max_hr=args.max_hr, min_dl=0.0,
+                tier=args.tier, gpu_count=args.gpu_count,
+            )
+            if preload_arg.strip().lower() == "auto":
+                closest = [r for r in closest if r["disk_gb"] >= 380.0]
+            if closest:
+                c = closest[0]
+                c_min = dl_total_gb * 8000.0 / max(1.0, float(c.get("dl_mbps") or 0.0) * DL_EFFICIENCY) / 60.0
+                raise RuntimeError(
+                    f"No executor can download {dl_total_gb:.0f} GB within {dl_ready_min:.0f} min "
+                    f"(needs {needed_dl:.0f} Mbps; max_hr={args.max_hr}, tier={args.tier}). "
+                    f"Closest qualifying node: {c['id8']} ({c['machine_name']} x{c['gpu_count']}, "
+                    f"${c['hr']}/hr, {c['dl_mbps']:.0f} Mbps) -> about {c_min:.1f} min. "
+                    f"Re-run with --ready-min {math.ceil(c_min)} to accept it."
+                )
         if not ranked:
             raise RuntimeError(
                 f"No executor matched filters for {model_key!r} "
-                f"(max_hr={args.max_hr}, min_dl={args.min_dl}, tier={args.tier}, gpu_count={args.gpu_count})"
+                f"(max_hr={args.max_hr}, min_dl={min_dl}, tier={args.tier}, gpu_count={args.gpu_count})"
             )
         selected = ranked[0]
+
+    node_dl = float(selected.get("dl_mbps") or 0.0)
+    download_plan["node_dl_mbps"] = node_dl
+    download_plan["est_ready_min"] = round(dl_total_gb * 8000.0 / max(1.0, node_dl * DL_EFFICIENCY) / 60.0, 1)
+    download_plan["meets_ready_target"] = bool(node_dl >= needed_dl)
 
     hr = float(selected["hr"])
     min_required = round(0.25 * hr, 4)
@@ -1571,6 +1635,7 @@ def cmd_spawn(args):
             "dry_run": True,
             "model": model_key,
             "preload_queue": planned_preload,
+            "download_plan": download_plan,
             "balance": round(balance, 4),
             "min_balance_required": min_required,
             "balance_sufficient": balance >= min_required,
@@ -1660,6 +1725,7 @@ def cmd_spawn(args):
         "model": model_key,
         "served_name": _model_served_name(model_key, entry),
         "cached_hit": cached_hit,
+        "download_plan": download_plan,
         "preload": preload_resp,
         "offer": selected,
         "ssh_ready_s": ssh_ready_s,
@@ -1961,7 +2027,10 @@ def build_parser():
     po = sub.add_parser("offers", help="Rank live Lium executors for a model")
     po.add_argument("--model", required=True, choices=model_choices)
     po.add_argument("--max-hr", type=float, default=1.25)
-    po.add_argument("--min-dl", type=float, default=300.0)
+    po.add_argument("--min-dl", type=float, default=None,
+                    help="Min listed download speed (Mbps). Default: derived so this model lands within --ready-min")
+    po.add_argument("--ready-min", type=float, default=READY_TARGET_MIN,
+                    help="Minutes the model download must finish within (default %(default)s)")
     po.add_argument("--tier", default="secure", help="Executor tier (secure, spot, flex, or any)")
     po.add_argument("--gpu-count", type=int, default=None)
     po.add_argument("--limit", type=int, default=10)
@@ -1980,7 +2049,10 @@ def build_parser():
     psp.add_argument("--gpu-count", type=int, default=None)
     psp.add_argument("--hours", type=int, default=2)
     psp.add_argument("--max-hr", type=float, default=1.0)
-    psp.add_argument("--min-dl", type=float, default=500.0)
+    psp.add_argument("--min-dl", type=float, default=None,
+                    help="Min listed download speed (Mbps). Default: derived so starter + preload queue land within --ready-min")
+    psp.add_argument("--ready-min", type=float, default=READY_TARGET_MIN,
+                    help="Minutes for the whole download set to be on disk (default %(default)s)")
     psp.add_argument("--tier", default="secure")
     psp.add_argument("--hostname", default="lium-spark")
     psp.add_argument("--image", default=DEFAULT_IMAGE)
