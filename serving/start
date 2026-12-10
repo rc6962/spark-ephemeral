@@ -93,6 +93,17 @@ llama_supports_fit() {
   [[ "$help_out" == *"--fit"* ]]
 }
 
+llama_supports_lazy_mode() {
+  local bin="$1"
+  local help_out=""
+  help_out="$("$bin" --help 2>&1 || true)"
+  [[ "$help_out" == *"--lazy-mode"* ]]
+}
+
+host_mem_avail_gb() {
+  awk '/MemAvailable:/ {printf "%d\n", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo 0
+}
+
 ensure_engram_symlink() {
   local dir="$1"
   local s1="" sdir="" engram="" target=""
@@ -270,12 +281,14 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/glm53-q2xl" >&2; exit 3; }
     FIT_ARGS=(-ngl 999)
     llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    LAZY_ARGS=(-lm none)
+    llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias glm-5.3-flash-unc \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" -lm mmap -c 65536 -np 1 -b 2048 -ub 1024 \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c 65536 -np 1 -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -283,12 +296,16 @@ case "$MODEL" in
     LLAMA_BIN="$(find_llama_bin llama-server)"
     MODEL_FILE="$(find_first_gguf /workspace/models/qwen4-gguf)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/qwen4-gguf" >&2; exit 3; }
+    FIT_ARGS=(-ngl 999)
+    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    LAZY_ARGS=(-lm none)
+    llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias qwen4-35b-a3b-ablit \
       --host "$HOST_BIND" --port "$PORT" \
-      -ngl 999 -lm mmap -c 65536 -np 4 -b 2048 -ub 1024 \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c 65536 -np 4 -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -298,12 +315,14 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/fnext-gguf" >&2; exit 3; }
     FIT_ARGS=(-ngl 999)
     llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    LAZY_ARGS=(-lm none)
+    llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias qwen3.8-flash-next-ablit \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       -c "${SPARK_CTX:-65536}" -np "${SPARK_SLOTS:-2}" \
       --api-key "$KEY"
     ;;
@@ -350,6 +369,10 @@ case "$MODEL" in
     elif llama_supports_fit "$LLAMA_BIN"; then
       OFFLOAD_ARGS=(-ngl 999 --fit on)
     fi
+    LAZY_ARGS=()
+    if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 135 ]; then
+      LAZY_ARGS=(-lm none --lazy-mode off)
+    fi
     MMPROJ_ARGS=()
     if [ "${SPARK_ENABLE_VISION:-0}" = "1" ]; then
       MMPROJ_FILE="$(find "$MDIR" -maxdepth 3 \( -type f -o -type l \) -iname '*mmproj*.gguf' 2>/dev/null | sort | head -n 1 || true)"
@@ -362,6 +385,7 @@ case "$MODEL" in
       --model "$MODEL_FILE" \
       --alias "$ALIAS" \
       "${OFFLOAD_ARGS[@]}" \
+      "${LAZY_ARGS[@]}" \
       "${MMPROJ_ARGS[@]}" \
       --host "$HOST_BIND" --port "$PORT" --api-key "$KEY" \
       --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
@@ -412,12 +436,14 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/hy4-unc-gguf" >&2; exit 3; }
     FIT_ARGS=(-ngl 999)
     llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    LAZY_ARGS=(-lm none)
+    llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias hy4-flash-unc \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       -c "${SPARK_CTX:-65536}" -np "${SPARK_SLOTS:-1}" \
       --api-key "$KEY"
     ;;

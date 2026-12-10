@@ -6,7 +6,9 @@ import signal
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE_DIR = os.environ.get("SPARK_STATE_DIR", "/workspace/.spark-router-serving")
@@ -401,8 +403,17 @@ def build_running():
 
 
 def probe_url(url):
-    _, out, _ = sh(f"curl -s -m 4 -H 'Authorization: Bearer {KEY}' {url} | head -c 160")
-    return '"data"' in out or '"id"' in out
+    req = urllib.request.Request(url, method="GET")
+    if KEY:
+        req.add_header("Authorization", "Bearer " + KEY)
+    try:
+        with urllib.request.urlopen(req, timeout=4) as r:
+            if r.status != 200:
+                return False
+            data = json.loads(r.read(65536).decode("utf-8", "replace"))
+        return isinstance(data, dict) and bool(data.get("data") or data.get("models"))
+    except Exception:
+        return False
 
 
 def current_model():

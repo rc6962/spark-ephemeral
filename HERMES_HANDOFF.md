@@ -129,17 +129,24 @@ python3 ~/liumctl.py ensure-template
 python3 ~/liumctl.py ensure-template --image ghcr.io/rc6962/spark-ephemeral --tag amd64 --recreate
 ```
 
-### Spawn Ephemeral Pod
+### Spawn Ephemeral Pod (Fast Starter + Background Preload Queue)
 ```bash
-# Dry-run preview (no spend)
-python3 ~/liumctl.py spawn --model qwen4-gguf --dry-run
+# Dry-run preview (defaults to fast starter qwen4-gguf + background preload queue)
+python3 ~/liumctl.py spawn --dry-run
 
-# Live spawn (checks >= 15-min balance, ensures template, rents, bootstraps, pulls with live progress, swaps, gates /v1/models)
-python3 ~/liumctl.py spawn --model qwen4-gguf --hours 2 --max-hr 1.0 --min-dl 500 --hostname lium-spark
+# Default smart boot: boots fast qwen4-gguf first (replies in ~2-3 min), then preloads qwen27/fnext-gguf/ds1017-coder in background
+python3 ~/liumctl.py spawn --hours 2 --max-hr 1.0 --min-dl 500 --hostname lium-spark
+
+# Boot a specific model directly without background preloading
+python3 ~/liumctl.py spawn --model qwen27 --hours 2
+
+# Override background preload queue explicitly
+python3 ~/liumctl.py spawn --model qwen4-gguf --preload qwen27,ds1017-coder --hours 2
 
 # Target a specific executor UUID or 8-char prefix
-python3 ~/liumctl.py spawn --model ds1017-coder --executor-id 1cad0c8e --gpu-count 2 --hours 4 --timeout 2400
+python3 ~/liumctl.py spawn --model ds1017-coder --executor-id 9dd463fa --gpu-count 1 --hours 4 --timeout 2400
 ```
+- When `--model` is omitted, `spawn` defaults to `qwen4-gguf` with `--preload auto` (sizing the pod for `ds1017-coder` `>=80 GB` VRAM + `>=380 GB` disk when available, so preloaded models fit cleanly without renting undersized boxes).
 
 ### Inspect Pod Status
 ```bash
@@ -147,10 +154,14 @@ python3 ~/liumctl.py status
 python3 ~/liumctl.py status --pod <pod_id_or_prefix>
 ```
 
-### Background Pull, Hot-Swap, & Evict
+### Background Pull, Preload Queue, Hot-Swap, & Evict
 ```bash
 # Pull a second model in the background while the active model keeps serving
 python3 ~/liumctl.py pull --model qwen27
+
+# Queue multiple models to preload sequentially in the background (auto-cancels cleanly if you /swap early)
+python3 ~/liumctl.py preload --models qwen27,fnext-gguf,ds1017-coder
+python3 ~/liumctl.py preload --stop
 
 # Pull synchronously (blocks until complete)
 python3 ~/liumctl.py pull --model qwen27 --sync
@@ -271,23 +282,24 @@ Hermes already has `providers.orders-7api` configured (`https://7api.st/v1`, `de
 
 ---
 
-## 7. Live Verification & Benchmarks (Pending Phase 3)
+## 7. Live End-to-End Lium Test & Measured Benchmarks (Verified 2026-12-10)
 
-Run and record results in Phase 3 against a live Lium pod before signing off production Hermes routing:
+Executed end-to-end on Lium pod `548f3950` (`9dd463fa`, `1x NVIDIA A100 80GB PCIe`, `216 GiB RAM`, `691 GB` free node disk / `396 GB` container `/workspace`, `4180 Mbps` listed DL, San Antonio US, `tier=secure`, `rel=99.8%`, `$0.810/hr`) using `ghcr.io/rc6962/spark-ephemeral:amd64`.
 
-### Phase 3 Verification Checklist
-- [ ] `python3 ~/liumctl.py balance` returns account balance and `$0.00/hr` idle when no pods are running.
-- [ ] `python3 ~/liumctl.py offers --model qwen4-gguf` and `--model ds1017-coder` rank valid executors accurately.
-- [ ] `python3 ~/liumctl.py ensure-template` creates/finds `spark-ephemeral-amd64` (`ghcr.io/rc6962/spark-ephemeral:amd64`).
-- [ ] `python3 ~/liumctl.py spawn --model qwen27 --dry-run` verifies redacted payload and balance check.
-- [ ] Live `spawn` reaches `RUNNING`, uploads `.vllm_api_key` + `.env` via stdin, completes `lium-bootstrap.sh`, pulls with live progress, swaps, and passes `/v1/models` gate.
-- [ ] Tailscale connectivity verified (zero-click `~/.hermes/.ts_authkey` or `tailscale-join`) and `/v1/chat/completions` succeeds with `Authorization: Bearer $(cat ~/.spark_api_key)`.
-- [ ] Hot-swap verified (`pull` background while serving + `swap` with `cached_hit=true` + `evict`).
-- [ ] `idle-reaper --check-only` and `destroy` verified (`DELETE /pods/{id}` confirmed removed and `~/.lium_ephemeral_state.json` cleaned).
+### Verification Checklist
+- [x] `python3 ~/liumctl.py balance` returned live balance (`$5.6448`) and `$0.0000/hr` idle before & after (`$5.1075` remaining, total live test spend **`$0.5373`**).
+- [x] `python3 ~/liumctl.py offers` + `_parse_executor_specs()` fixed after live testing so whole-host-only nodes (`840ca476`, `270ca725`) are not offered in illegal partial GPU splits (`gpu_split_not_allowed`).
+- [x] `python3 ~/liumctl.py ensure-template` registered `spark-ephemeral-amd64` (`ghcr.io/rc6962/spark-ephemeral:amd64`) and Lium pulled/started the container in ~4m09s.
+- [x] Live secrets uploaded via `stdin` (`0600`), `lium-bootstrap.sh` started `tailscaled 1.106.4` (`userspace` mode) and `spark-swapd` v5 (`process_manager=direct`).
+- [x] Auth verified on both `127.0.0.1:18000` and Lium's mapped external port `20.225.161.248:20044`: HTTP `401` unauthenticated, HTTP `200` with `Bearer $(cat ~/.spark_api_key)`.
+- [x] Background preload verified (`qwen27` pulled `20.59 GB` in **44.7s** / ~460 MB/s while `qwen4-gguf` actively served at 109–111 tok/s).
+- [x] Multi-engine hot-swaps verified (`llama.cpp` `qwen4-gguf` ↔ `vLLM` `qwen27` ↔ `llama.cpp` `ds1017-coder`), with `--lazy-mode off` fixing Lium `gocryptfs` FUSE mmap slowdowns and `probe_url` JSON parsing fixed in `spark-swapd.py`.
+- [x] Shard-6 Engram symlink verified on `ds1017-coder` (`...-00006-of-00006.gguf -> DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`, `110.6 GB`), `69,584 MiB / 81,920 MiB` VRAM + `111 GiB / 216 GiB` host RAM resident.
+- [x] `python3 ~/liumctl.py destroy --all` verified pod removal (`Active Pods: 0`, `Burn Per Hour: $0.0000/hr`).
 
-### Benchmark Log (Fill During Phase 3)
-| Model | Executor / GPU | DL Speed | Boot + Bootstrap (s) | Pull Time (s / MB/s) | Swap Time (s) | Decode Speed (tok/s) | Cost / hr | Notes |
-|---|---|---:|---:|---:|---:|---:|---:|---|
-| `qwen27` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `qwen4-gguf` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
-| `ds1017-coder` | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | |
+### Measured Benchmark Log (`1x NVIDIA A100 80GB PCIe`, `$0.810/hr`)
+| Model | Engine | Pull Time / Speed (`pfetch`) | Cold / Warm Swap Time | Prefill Speed | Decode Speed | Notes |
+|---|---|---:|---:|---:|---:|---|
+| `qwen4-gguf` (`qwen4-35b-a3b-ablit`) | `llama.cpp` `b13132` (`-lm none --lazy-mode off`) | **76.4s** @ **454.3 MB/s** (`33.8 GB` payload) | **47.8s** (cached) / **47.1s** (from `qwen27`) / **94.0s** (from `ds1017-coder`) | **65.6–232.8 tok/s** | **109.4–111.2 tok/s** | `24,740 MiB` VRAM; fixing `--lazy-mode off` lifted speed from `2.9` -> `111 tok/s` |
+| `qwen27` (`qwen3.8-27b-ablit`) | `vLLM` `0.35.0` (`MarlinNvFp4`) | **44.7s** @ **~460 MB/s** (`20.59 GB`, background preload) | **324.9s** cold (incl. ~250s one-time FlashInfer JIT compile) | — | **54.9–55.7 tok/s** | `67,232 MiB` VRAM; preloaded with zero downtime on `qwen4-gguf` |
+| `ds1017-coder` (`deepseek-v4.1-1017-coder`) | `llama.cpp` `b13132` (`-lm none --lazy-mode off`) | **420.7s** (7m 01s) @ **417.5 MB/s** (`171.1 GiB` counted) | **384.7s** load (`814.7s` cold pull+load) | **2.38 tok/s** cold / **144.9 tok/s** warm | **51.8–51.9 tok/s** | `69,584 MiB` VRAM + `111 GiB` RAM (Engram resident); non-refusal creative prompt passed |

@@ -115,24 +115,24 @@ _EMBEDDED_MODELS = {
     },
 }
 
-_REMOTE_HTTP_PY = (
-    "import json,os,sys,urllib.error,urllib.request;"
-    "spec=json.loads(sys.stdin.read());"
-    "kp='/workspace/.vllm_api_key';"
-    "key=open(kp,'r',encoding='utf-8').read().strip() if os.path.exists(kp) else '';"
-    "hdrs={'Authorization':'Bearer '+key} if key else {};"
-    "body=spec.get('payload');"
-    "data=json.dumps(body).encode('utf-8') if body is not None else None;"
-    "if data is not None:\n hdrs['Content-Type']='application/json'\n"
-    "req=urllib.request.Request(spec['url'],data=data,headers=hdrs,method=spec.get('method','GET'));"
-    "try:\n"
-    " resp=urllib.request.urlopen(req,timeout=spec.get('timeout',20));\n"
-    " print(json.dumps({'http_code':resp.status,'raw':resp.read().decode('utf-8','replace')}))\n"
-    "except urllib.error.HTTPError as e:\n"
-    " print(json.dumps({'http_code':e.code,'raw':e.read().decode('utf-8','replace')}))\n"
-    "except Exception as e:\n"
-    " print(json.dumps({'http_code':0,'error':str(e)}))"
-)
+_REMOTE_HTTP_PY = """import json, os, sys, urllib.error, urllib.request
+spec = json.loads(sys.stdin.read())
+kp = '/workspace/.vllm_api_key'
+key = open(kp, 'r', encoding='utf-8').read().strip() if os.path.exists(kp) else ''
+hdrs = {'Authorization': 'Bearer ' + key} if key else {}
+body = spec.get('payload')
+data = json.dumps(body).encode('utf-8') if body is not None else None
+if data is not None:
+    hdrs['Content-Type'] = 'application/json'
+req = urllib.request.Request(spec['url'], data=data, headers=hdrs, method=spec.get('method', 'GET'))
+try:
+    resp = urllib.request.urlopen(req, timeout=spec.get('timeout', 20))
+    print(json.dumps({'http_code': resp.status, 'raw': resp.read().decode('utf-8', 'replace')}))
+except urllib.error.HTTPError as e:
+    print(json.dumps({'http_code': e.code, 'raw': e.read().decode('utf-8', 'replace')}))
+except Exception as e:
+    print(json.dumps({'http_code': 0, 'error': str(e)}))
+"""
 
 
 def load_models():
@@ -746,6 +746,16 @@ def _parse_executor_specs(ex):
     loc_parts = [p for p in (loc.get("city"), loc.get("country_code") or loc.get("country")) if p]
     location_str = ", ".join(loc_parts) if loc_parts else "unknown"
 
+    avail_gpu = int(ex.get("available_gpu_count") or 0)
+    raw_min_gpu = ex.get("min_gpu_count_for_rental")
+    if raw_min_gpu is not None:
+        min_gpu = max(1, int(raw_min_gpu))
+    elif avail_gpu > 1 and specs.get("split_disk") is None:
+        # Whole-host-only nodes omit min_gpu_count_for_rental and split_disk
+        min_gpu = avail_gpu
+    else:
+        min_gpu = 1
+
     return {
         "vram_each_gb": vram_each,
         "ram_gb": ram_gb,
@@ -753,8 +763,8 @@ def _parse_executor_specs(ex):
         "dl_mbps": dl_mbps,
         "reliability_pct": rel_val,
         "tier": str(ex.get("tier") or "unknown"),
-        "min_gpu_count": max(1, int(ex.get("min_gpu_count_for_rental") or 1)),
-        "avail_gpu_count": int(ex.get("available_gpu_count") or 0),
+        "min_gpu_count": min_gpu,
+        "avail_gpu_count": avail_gpu,
         "price_per_gpu": float(ex.get("price_per_gpu") or 0.0),
         "machine_name": str(ex.get("machine_name") or "unknown"),
         "location": location_str,
