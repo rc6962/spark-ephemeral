@@ -1519,6 +1519,7 @@ def cmd_spawn(args):
         executors = executors.get("executors") or executors.get("data") or []
 
     entry = MODELS[model_key]
+    below_target_note = None
     if args.executor_id:
         ex = find_executor_by_id(executors, args.executor_id)
         parsed = _parse_executor_specs(ex)
@@ -1563,7 +1564,6 @@ def cmd_spawn(args):
                 tier=args.tier,
                 gpu_count=args.gpu_count,
             )
-        below_target_note = None
         if not ranked and dl_floor_source == "auto":
             # No node meets the ready target: take the qualifying node that downloads the set fastest
             # instead of refusing, and say so in the output.
