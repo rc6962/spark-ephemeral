@@ -1563,8 +1563,10 @@ def cmd_spawn(args):
                 tier=args.tier,
                 gpu_count=args.gpu_count,
             )
+        below_target_note = None
         if not ranked and dl_floor_source == "auto":
-            # Strict ready target met nothing: name the closest qualifying node and its real time.
+            # No node meets the ready target: take the qualifying node that downloads the set fastest
+            # instead of refusing, and say so in the output.
             closest, _ = rank_offers(
                 executors, model_key=offer_model, max_hr=args.max_hr, min_dl=0.0,
                 tier=args.tier, gpu_count=args.gpu_count,
@@ -1572,14 +1574,10 @@ def cmd_spawn(args):
             if preload_arg.strip().lower() == "auto":
                 closest = [r for r in closest if r["disk_gb"] >= 380.0]
             if closest:
-                c = closest[0]
-                c_min = dl_total_gb * 8000.0 / max(1.0, float(c.get("dl_mbps") or 0.0) * DL_EFFICIENCY) / 60.0
-                raise RuntimeError(
-                    f"No executor can download {dl_total_gb:.0f} GB within {dl_ready_min:.0f} min "
-                    f"(needs {needed_dl:.0f} Mbps; max_hr={args.max_hr}, tier={args.tier}). "
-                    f"Closest qualifying node: {c['id8']} ({c['machine_name']} x{c['gpu_count']}, "
-                    f"${c['hr']}/hr, {c['dl_mbps']:.0f} Mbps) -> about {c_min:.1f} min. "
-                    f"Re-run with --ready-min {math.ceil(c_min)} to accept it."
+                ranked = [max(closest, key=lambda r: float(r.get("dl_mbps") or 0.0))]
+                below_target_note = (
+                    f"no node downloads {dl_total_gb:.0f} GB within {dl_ready_min:.0f} min; "
+                    f"picked the fastest qualifying node"
                 )
         if not ranked:
             raise RuntimeError(
@@ -1592,6 +1590,7 @@ def cmd_spawn(args):
     download_plan["node_dl_mbps"] = node_dl
     download_plan["est_ready_min"] = round(dl_total_gb * 8000.0 / max(1.0, node_dl * DL_EFFICIENCY) / 60.0, 1)
     download_plan["meets_ready_target"] = bool(node_dl >= needed_dl)
+    download_plan["below_target_note"] = below_target_note
 
     hr = float(selected["hr"])
     min_required = round(0.25 * hr, 4)

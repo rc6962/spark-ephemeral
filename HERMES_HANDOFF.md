@@ -157,7 +157,7 @@ python3 ~/liumctl.py spawn --model ds1017-coder --executor-id 9dd463fa --gpu-cou
 - When `--model` is omitted, `spawn` defaults to `qwen4-gguf` with `--preload auto` (sizing the pod for `ds1017-coder` `>=80 GB` VRAM + `>=380 GB` disk when available, so preloaded models fit cleanly without renting undersized boxes).
 
 ### Ready-Time Target (default speed rule)
-`spawn` and `offers` no longer use a fixed download-speed floor. Unless `--min-dl` is given, the floor is computed so the **whole download set lands within `--ready-min` minutes (default 10)**: starter model plus its preload queue for `spawn`, the single model for `offers` (formula: total GB x 8000 / (minutes x 60) / 0.85). `spawn` output carries a `download_plan` block (`needed_mbps`, `node_dl_mbps`, `est_ready_min`, `meets_ready_target`). If nothing on the market meets the target, `spawn` refuses and names the closest qualifying node with its estimated time and the `--ready-min` to accept it.
+`spawn` and `offers` no longer use a fixed download-speed floor. Unless `--min-dl` is given, the floor is computed so the **whole download set lands within `--ready-min` minutes (default 10)**: starter model plus its preload queue for `spawn`, the single model for `offers` (formula: total GB x 8000 / (minutes x 60) / 0.85). `spawn` output carries a `download_plan` block (`needed_mbps`, `node_dl_mbps`, `est_ready_min`, `meets_ready_target`). If nothing on the market meets the target, `spawn` still runs from one command: it picks the qualifying node that downloads the set fastest and sets `download_plan.below_target_note` (check `est_ready_min` for the real time).
 
 ### Inspect Pod Status
 ```bash
