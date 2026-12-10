@@ -1360,8 +1360,74 @@ def cmd_ensure_template(args):
     print(json.dumps({"created": created, "template": tmpl}, indent=2))
 
 
+DEFAULT_STARTER_MODEL = "qwen4-gguf"
+DEFAULT_PRELOAD_QUEUE = ["qwen27", "fnext-gguf", "ds1017-coder"]
+
+
+def _resolve_preload_models(preload_arg, primary_model, final_health=None, selected_offer=None):
+    if not preload_arg or str(preload_arg).strip().lower() == "none":
+        return []
+    raw_arg = str(preload_arg).strip()
+    if raw_arg.lower() == "auto":
+        cands = [m for m in DEFAULT_PRELOAD_QUEUE if m != primary_model and m in MODELS]
+    else:
+        cands = [m.strip() for m in raw_arg.split(",") if m.strip()]
+        for m in cands:
+            if m not in MODELS:
+                raise ValueError(f"Unknown preload model '{m}'; valid: {', '.join(sorted(MODELS.keys()))}")
+        cands = [m for m in cands if m != primary_model]
+
+    if raw_arg.lower() != "auto":
+        return cands
+
+    # Filter auto preload queue to models that fit remaining pod disk and total VRAM+RAM
+    disk_free = None
+    if isinstance(final_health, dict) and final_health.get("disk_free_gb") is not None:
+        disk_free = float(final_health["disk_free_gb"])
+    elif selected_offer and selected_offer.get("disk_gb") is not None:
+        disk_free = max(0.0, float(selected_offer["disk_gb"]) - float(MODELS[primary_model].get("size_gb", 0)))
+
+    total_vram = None
+    avail_ram = None
+    if isinstance(final_health, dict):
+        gpus = final_health.get("gpus") or []
+        if gpus:
+            total_vram = sum(float(g.get("total_gb") or 0) for g in gpus)
+        mem = final_health.get("mem") or {}
+        if mem.get("total_gb") is not None:
+            avail_ram = float(mem["total_gb"])
+    if total_vram is None and selected_offer:
+        total_vram = float(selected_offer.get("total_vram_gb") or 0)
+    if avail_ram is None and selected_offer:
+        avail_ram = float(selected_offer.get("ram_gb") or 0)
+
+    filtered = []
+    remaining_disk = disk_free
+    for m in cands:
+        ent = MODELS[m]
+        sz = float(ent.get("size_gb") or 40.0)
+        if remaining_disk is not None and (remaining_disk - sz) < 60.0:
+            continue
+        if total_vram is not None and avail_ram is not None:
+            if _model_engine(m, ent) == "vllm":
+                if total_vram < sz * 0.95:
+                    continue
+            elif (total_vram + avail_ram) < (sz + 24.0):
+                continue
+        filtered.append(m)
+        if remaining_disk is not None:
+            remaining_disk -= sz
+    return filtered
+
+
 def cmd_spawn(args):
     t_start = time.time()
+    explicit_model = args.model is not None
+    model_key = args.model or DEFAULT_STARTER_MODEL
+    preload_arg = args.preload if args.preload is not None else ("none" if explicit_model else "auto")
+    if preload_arg and preload_arg.strip().lower() not in ("auto", "none"):
+        _resolve_preload_models(preload_arg, model_key)
+
     me = lium_request("GET", "/users/me")
     balance = float(me.get("balance") or 0.0)
 
@@ -1369,7 +1435,7 @@ def cmd_spawn(args):
     if not isinstance(executors, list):
         executors = executors.get("executors") or executors.get("data") or []
 
-    entry = MODELS[args.model]
+    entry = MODELS[model_key]
     if args.executor_id:
         ex = find_executor_by_id(executors, args.executor_id)
         parsed = _parse_executor_specs(ex)
@@ -1379,11 +1445,11 @@ def cmd_spawn(args):
                 raise RuntimeError(
                     f"Executor {ex['id']} supports {parsed['min_gpu_count']}..{parsed['avail_gpu_count']} GPUs, got {n}"
                 )
-            selected = _score_candidate(ex, parsed, args.model, entry, n)
+            selected = _score_candidate(ex, parsed, model_key, entry, n)
         else:
             ranked_one, _ = rank_offers(
                 [ex],
-                model_key=args.model,
+                model_key=model_key,
                 max_hr=max(args.max_hr, parsed["avail_gpu_count"] * parsed["price_per_gpu"]),
                 min_dl=0.0,
                 tier="any",
@@ -1392,19 +1458,31 @@ def cmd_spawn(args):
             if ranked_one:
                 selected = ranked_one[0]
             else:
-                selected = _score_candidate(ex, parsed, args.model, entry, parsed["min_gpu_count"])
+                selected = _score_candidate(ex, parsed, model_key, entry, parsed["min_gpu_count"])
     else:
+        offer_model = "ds1017-coder" if (preload_arg.strip().lower() == "auto" and "ds1017-coder" in MODELS) else model_key
         ranked, _ = rank_offers(
             executors,
-            model_key=args.model,
+            model_key=offer_model,
             max_hr=args.max_hr,
             min_dl=args.min_dl,
             tier=args.tier,
             gpu_count=args.gpu_count,
         )
+        if preload_arg.strip().lower() == "auto":
+            ranked = [r for r in ranked if r["disk_gb"] >= 380.0]
+        if not ranked and offer_model != model_key:
+            ranked, _ = rank_offers(
+                executors,
+                model_key=model_key,
+                max_hr=args.max_hr,
+                min_dl=args.min_dl,
+                tier=args.tier,
+                gpu_count=args.gpu_count,
+            )
         if not ranked:
             raise RuntimeError(
-                f"No executor matched filters for {args.model!r} "
+                f"No executor matched filters for {model_key!r} "
                 f"(max_hr={args.max_hr}, min_dl={args.min_dl}, tier={args.tier}, gpu_count={args.gpu_count})"
             )
         selected = ranked[0]
@@ -1433,7 +1511,7 @@ def cmd_spawn(args):
         dry_run=args.dry_run,
     )
     template_id = tmpl.get("id") or (tmpl.get("template") or {}).get("id")
-    pod_name = f"spark-{args.model[:10]}-{int(time.time()) % 10000}"
+    pod_name = f"spark-{model_key[:10]}-{int(time.time()) % 10000}"
 
     rent_payload = {
         "pod_name": pod_name,
@@ -1446,9 +1524,11 @@ def cmd_spawn(args):
     }
 
     if args.dry_run:
+        planned_preload = _resolve_preload_models(preload_arg, model_key, selected_offer=selected)
         print(json.dumps({
             "dry_run": True,
-            "model": args.model,
+            "model": model_key,
+            "preload_queue": planned_preload,
             "balance": round(balance, 4),
             "min_balance_required": min_required,
             "balance_sufficient": balance >= min_required,
@@ -1481,7 +1561,7 @@ def cmd_spawn(args):
     record_pod_state(pod_id, {
         "pod_name": pod_name,
         "executor_id": selected["executor_id"],
-        "model": args.model,
+        "model": model_key,
         "gpu_name": selected["machine_name"],
         "gpu_count": selected["gpu_count"],
         "price_per_hour": hr,
@@ -1496,10 +1576,20 @@ def cmd_spawn(args):
         _upload_pod_secrets_and_bootstrap(pod, spark_key, hf_tok, ts_key, args.hostname)
         _wait_for_swapd_ready(pod, timeout_s=90)
 
-        cached_hit, _ = pull_with_progress(pod, args.model, timeout_s=args.timeout)
+        cached_hit, _ = pull_with_progress(pod, model_key, timeout_s=args.timeout)
         swap_resp, final_health, models_data, swap_s = swap_and_gate(
-            pod, args.model, timeout_s=min(args.timeout, 900), auto_pull=False
+            pod, model_key, timeout_s=min(args.timeout, 900), auto_pull=False
         )
+
+        preload_queue = _resolve_preload_models(
+            preload_arg, model_key, final_health=final_health, selected_offer=selected
+        )
+        preload_resp = None
+        if preload_queue:
+            _, preload_resp = swapd_post(
+                pod, "/preload", {"models": preload_queue, "min_free_gb": 60}, timeout=20
+            )
+            _, final_health = swapd_get(pod, "/health", timeout=15)
 
         pod = lium_request("GET", f"/pods/{pod_id}")
         endpoints = compute_endpoints(pod, final_health)
@@ -1513,8 +1603,8 @@ def cmd_spawn(args):
 
     record_pod_state(pod_id, {
         "pod_name": pod.get("pod_name") or pod_name,
-        "model": args.model,
-        "served_name": _model_served_name(args.model, entry),
+        "model": model_key,
+        "served_name": _model_served_name(model_key, entry),
         "ssh_connect_cmd": pod.get("ssh_connect_cmd"),
         "ports_mapping": parse_ports_mapping(pod.get("ports_mapping")),
         "api_key_file": str(SPARK_API_KEY_FILE),
@@ -1525,9 +1615,10 @@ def cmd_spawn(args):
         "status": "healthy",
         "pod_id": pod_id,
         "pod_name": pod.get("pod_name") or pod_name,
-        "model": args.model,
-        "served_name": _model_served_name(args.model, entry),
+        "model": model_key,
+        "served_name": _model_served_name(model_key, entry),
         "cached_hit": cached_hit,
+        "preload": preload_resp,
         "offer": selected,
         "ssh_ready_s": ssh_ready_s,
         "swap_s": swap_s,
@@ -1626,6 +1717,34 @@ def cmd_swap(args):
         **endpoints,
         "health": final_health,
     }, indent=2))
+
+
+def cmd_preload(args):
+    pod = resolve_pod(args.pod)
+    if str(pod.get("status") or "").upper() != "RUNNING":
+        raise RuntimeError(f"Pod {pod.get('id')} is {pod.get('status')}; must be RUNNING")
+    if args.stop:
+        code, resp = swapd_post(pod, "/preload/stop", {}, timeout=25)
+        print(json.dumps({"pod_id": pod.get("id"), "http_code": code, "preload": resp}, indent=2))
+        if code != 200:
+            sys.exit(1)
+        return
+    raw_models = (args.models or "").strip()
+    if not raw_models:
+        raise RuntimeError("Pass --models m1,m2 or --stop")
+    models_list = [m.strip() for m in raw_models.split(",") if m.strip()]
+    for m in models_list:
+        if m not in MODELS:
+            raise ValueError(f"Unknown model '{m}'; valid: {', '.join(sorted(MODELS.keys()))}")
+    code, resp = swapd_post(
+        pod,
+        "/preload",
+        {"models": models_list, "min_free_gb": float(args.min_free_gb)},
+        timeout=25,
+    )
+    print(json.dumps({"pod_id": pod.get("id"), "http_code": code, "preload": resp}, indent=2))
+    if code not in (200, 202):
+        sys.exit(1)
 
 
 def cmd_evict(args):
@@ -1813,7 +1932,8 @@ def build_parser():
     pt.add_argument("--recreate", action="store_true")
 
     psp = sub.add_parser("spawn", help="Rent a Lium pod, upload secrets via stdin, bootstrap, pull, and serve")
-    psp.add_argument("--model", required=True, choices=model_choices)
+    psp.add_argument("--model", default=None, choices=model_choices, help=f"Initial model to boot (default: {DEFAULT_STARTER_MODEL})")
+    psp.add_argument("--preload", default=None, help="Background preload queue after serving: 'auto', 'none', or comma-separated keys")
     psp.add_argument("--executor-id", default=None, help="Full UUID or unambiguous prefix")
     psp.add_argument("--gpu-count", type=int, default=None)
     psp.add_argument("--hours", type=int, default=2)
@@ -1838,6 +1958,12 @@ def build_parser():
     psw.add_argument("--model", required=True, choices=model_choices)
     psw.add_argument("--pod", default=None)
     psw.add_argument("--timeout", type=int, default=1800)
+
+    ppr = sub.add_parser("preload", help="Queue or stop background model preloading while active model serves")
+    ppr.add_argument("--models", default="", help="Comma-separated model keys to preload sequentially")
+    ppr.add_argument("--min-free-gb", type=float, default=60.0)
+    ppr.add_argument("--stop", action="store_true")
+    ppr.add_argument("--pod", default=None)
 
     pev = sub.add_parser("evict", help="Evict cached model weights from pod disk")
     pev.add_argument("--model", required=True, choices=model_choices)
@@ -1870,6 +1996,7 @@ def main():
         "spawn": cmd_spawn,
         "status": cmd_status,
         "pull": cmd_pull,
+        "preload": cmd_preload,
         "swap": cmd_swap,
         "evict": cmd_evict,
         "tailscale-join": cmd_tailscale_join,

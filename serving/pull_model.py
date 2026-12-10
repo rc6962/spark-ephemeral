@@ -141,7 +141,7 @@ def _enable_fast_transfer():
         pass
 
 
-def pull_single(model_key, force=False):
+def pull_single(model_key, force=False, cancel_event=None, workers=None):
     """Pull a single model key via pfetch (or snapshot_download fallback), verify, and evict cache."""
     if model_key not in MODELS or "repo" not in MODELS[model_key]:
         raise ValueError(f"Model '{model_key}' has no HuggingFace repo definition")
@@ -215,9 +215,11 @@ def pull_single(model_key, force=False):
                     local_dir=mdir,
                     allow_patterns=allow_patterns,
                     token=token,
+                    workers=workers,
                     status_cb=_on_progress,
+                    cancel_event=cancel_event,
                 )
-            except (PermissionError, MemoryError):
+            except (PermissionError, MemoryError, pfetch.PreloadCancelled):
                 raise
             except Exception as pfetch_err:
                 sys.stderr.write(
@@ -266,6 +268,18 @@ def pull_single(model_key, force=False):
         }
         write_status(result)
         return result
+    except pfetch.PreloadCancelled:
+        write_status({
+            "model": model_key,
+            "repo": entry["repo"],
+            "state": "cancelled",
+            "started_at": started_at,
+            "finished_at": time.time(),
+            "dir": mdir,
+            "bytes_on_disk": dir_bytes(mdir),
+            "expected_gb": entry["size_gb"],
+        })
+        raise
     except Exception as e:
         write_status({
             "model": model_key,
@@ -281,14 +295,14 @@ def pull_single(model_key, force=False):
         raise
 
 
-def pull_model(model_key, force=False):
+def pull_model(model_key, force=False, cancel_event=None, workers=None):
     """Pull a single model or all components of a co:* profile."""
     if model_key in CO_PROFILES:
         results = []
         for comp in CO_PROFILES[model_key]:
-            results.append(pull_single(comp, force=force))
+            results.append(pull_single(comp, force=force, cancel_event=cancel_event, workers=workers))
         return {"model": model_key, "state": "complete", "components": results}
-    return pull_single(model_key, force=force)
+    return pull_single(model_key, force=force, cancel_event=cancel_event, workers=workers)
 
 
 def main():

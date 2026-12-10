@@ -18,6 +18,11 @@ READ_BLOCK_BYTES = 1024 * 1024
 USER_AGENT = "spark-pfetch/1.0"
 
 
+class PreloadCancelled(Exception):
+    """Raised when a background preload is cancelled in favor of /swap or stop."""
+    pass
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Strip Authorization headers when redirecting off HuggingFace primary hosts."""
 
@@ -208,6 +213,7 @@ def fetch_repo(
     chunk_mb=None,
     status_cb=None,
     check_tmpfs_ram=True,
+    cancel_event=None,
 ):
     """Download matching files from a HuggingFace repo using parallel HTTP Range requests."""
     workers = int(workers if workers is not None else os.environ.get("PFETCH_WORKERS", "48"))
@@ -343,6 +349,8 @@ def fetch_repo(
         force_re_resolve = False
 
         for attempt in range(max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise PreloadCancelled("Preload cancelled")
             if stop_event.is_set():
                 return
             if is_tmpfs:
@@ -377,6 +385,8 @@ def fetch_repo(
 
                     offset = start
                     while attempt_bytes < expected_len:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise PreloadCancelled("Preload cancelled")
                         if stop_event.is_set():
                             return
                         to_read = min(READ_BLOCK_BYTES, expected_len - attempt_bytes)
@@ -413,7 +423,7 @@ def fetch_repo(
                         with progress_lock:
                             files_done += 1
                 return
-            except PermissionError:
+            except (PermissionError, PreloadCancelled):
                 raise
             except urllib.error.HTTPError as e:
                 if attempt_bytes:
@@ -435,6 +445,8 @@ def fetch_repo(
     def _worker_loop():
         try:
             while not stop_event.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise PreloadCancelled("Preload cancelled")
                 with task_lock:
                     try:
                         fs, start, end = next(tasks)
@@ -446,6 +458,9 @@ def fetch_repo(
 
     def _monitor_loop():
         while not done_event.wait(timeout=2.5):
+            if cancel_event is not None and cancel_event.is_set():
+                _record_error(PreloadCancelled("Preload cancelled"))
+                return
             if stop_event.is_set():
                 return
             if is_tmpfs:
@@ -475,6 +490,12 @@ def fetch_repo(
                     except OSError:
                         pass
                     fs.fd = None
+                if (cancel_event is not None and cancel_event.is_set()) or isinstance(first_err[0], PreloadCancelled):
+                    if not fs.done and os.path.exists(fs.part_path):
+                        try:
+                            os.remove(fs.part_path)
+                        except OSError:
+                            pass
 
     if first_err[0] is not None:
         raise first_err[0]

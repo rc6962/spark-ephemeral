@@ -58,6 +58,7 @@ def load_dot_env(path=ENV_FILE):
 load_dot_env()
 
 from model_catalog import CO_PROFILES, FLOOR_GB, MODELS, SINGLE_VALID, VALID_MODELS, active_models_for  # noqa: E402
+from pfetch import PreloadCancelled  # noqa: E402
 from pull_model import is_model_complete, pull_model  # noqa: E402
 
 OP_LOCK = threading.Lock()
@@ -66,6 +67,18 @@ DIRECT_PROCS = {}
 SWAP_TARGET = None
 PULL_THREAD = None
 PULL_TARGET = None
+PRELOAD_LOCK = threading.Lock()
+PRELOAD_THREAD = None
+PRELOAD_CANCEL = threading.Event()
+PRELOAD_STATE = {
+    "active": False,
+    "queue": [],
+    "current": None,
+    "completed": [],
+    "skipped": [],
+    "errors": {},
+    "cancelled": False,
+}
 
 
 def read_key():
@@ -622,10 +635,123 @@ def clear_swapping():
         pass
 
 
+def get_preload_status():
+    with PRELOAD_LOCK:
+        snap = dict(PRELOAD_STATE)
+        snap["queue"] = list(PRELOAD_STATE["queue"])
+        snap["completed"] = list(PRELOAD_STATE["completed"])
+        snap["skipped"] = list(PRELOAD_STATE["skipped"])
+        snap["errors"] = dict(PRELOAD_STATE["errors"])
+        return snap
+
+
+def stop_preload(wait_s=8.0):
+    PRELOAD_CANCEL.set()
+    t = PRELOAD_THREAD
+    if t and t.is_alive():
+        t.join(timeout=wait_s)
+    with PRELOAD_LOCK:
+        if not (PRELOAD_THREAD and PRELOAD_THREAD.is_alive()):
+            PRELOAD_STATE["active"] = False
+            PRELOAD_STATE["current"] = None
+            PRELOAD_STATE["cancelled"] = True
+    return get_preload_status()
+
+
+def start_preload(models_list, min_free_gb=60.0):
+    global PRELOAD_THREAD
+    if not isinstance(models_list, list) or not models_list:
+        return 400, {"error": "models must be a non-empty list"}
+
+    expanded = []
+    seen = set()
+    for m in models_list:
+        if m not in VALID_MODELS:
+            return 400, {"error": f"invalid model '{m}'", "valid": sorted(VALID_MODELS)}
+        for sub in active_models_for(m):
+            if sub not in seen:
+                seen.add(sub)
+                expanded.append(sub)
+
+    if PRELOAD_THREAD and PRELOAD_THREAD.is_alive():
+        return 409, {"error": "preload_in_progress", "preload_status": get_preload_status()}
+
+    load_dot_env()
+    PRELOAD_CANCEL.clear()
+    bg_workers = int(os.environ.get("PFETCH_BG_WORKERS", "20"))
+    with PRELOAD_LOCK:
+        PRELOAD_STATE.update({
+            "active": True,
+            "queue": list(expanded),
+            "current": None,
+            "completed": [],
+            "skipped": [],
+            "errors": {},
+            "cancelled": False,
+        })
+
+    def _preload_runner():
+        try:
+            for m in expanded:
+                if PRELOAD_CANCEL.is_set():
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["cancelled"] = True
+                    break
+                while OP_LOCK.locked():
+                    if PRELOAD_CANCEL.is_set():
+                        break
+                    time.sleep(1.0)
+                if PRELOAD_CANCEL.is_set():
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["cancelled"] = True
+                    break
+
+                if is_model_complete(m):
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["completed"].append(m)
+                    continue
+
+                need_disk = float((MODELS.get(m) or {}).get("size_gb", 40)) + float(min_free_gb)
+                free_disk = disk_free_gb()
+                if free_disk is not None and free_disk < need_disk:
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["skipped"].append({
+                            "model": m,
+                            "reason": f"insufficient_disk ({free_disk:.1f}GB free < {need_disk:.1f}GB required)",
+                        })
+                    continue
+
+                with PRELOAD_LOCK:
+                    PRELOAD_STATE["current"] = m
+                try:
+                    pull_model(m, force=False, cancel_event=PRELOAD_CANCEL, workers=bg_workers)
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["completed"].append(m)
+                except PreloadCancelled:
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["cancelled"] = True
+                    break
+                except Exception as exc:
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["errors"][m] = str(exc)
+                finally:
+                    with PRELOAD_LOCK:
+                        PRELOAD_STATE["current"] = None
+        finally:
+            with PRELOAD_LOCK:
+                PRELOAD_STATE["active"] = False
+                PRELOAD_STATE["current"] = None
+
+    PRELOAD_THREAD = threading.Thread(target=_preload_runner, daemon=True)
+    PRELOAD_THREAD.start()
+    return 202, {"status": "preloading", "preload_status": get_preload_status()}
+
+
 def start_background_pull(model):
     global PULL_THREAD, PULL_TARGET
     if model not in VALID_MODELS:
         return 400, {"error": "invalid model", "valid": sorted(VALID_MODELS)}
+    stop_preload(wait_s=8.0)
     if PULL_THREAD and PULL_THREAD.is_alive():
         return 409, {"error": "pull_in_progress", "target": PULL_TARGET}
 
@@ -686,6 +812,7 @@ def do_swap(model, timeout_s=600, auto_pull=True, rpc_peers=None):
             "error": "build in progress (nvcc/ninja active); swap refused to avoid OOM",
             "hint": "wait for build to finish or POST /drain after build",
         }
+    stop_preload(wait_s=8.0)
     if not OP_LOCK.acquire(blocking=False):
         return 409, {"error": "swap_in_progress", "target": SWAP_TARGET}
 
@@ -845,6 +972,7 @@ class Handler(BaseHTTPRequestHandler):
                 "swap_target": SWAP_TARGET,
                 "pull_in_progress": pull_active,
                 "pull_status": pstat,
+                "preload_status": get_preload_status(),
                 "cuda_free_gb": cuda_free_gb(),
                 "mem": mem_info(),
                 "build_running": build_running(),
@@ -882,11 +1010,21 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("sync"):
                 if model not in VALID_MODELS:
                     return self._reply(400, {"error": "invalid model", "valid": sorted(VALID_MODELS)})
+                stop_preload(wait_s=8.0)
                 load_dot_env()
                 res = pull_model(model, force=bool(body.get("force", False)))
                 return self._reply(200, res)
             code, obj = start_background_pull(model)
             return self._reply(code, obj)
+        if path == "/preload":
+            code, obj = start_preload(
+                body.get("models") or [],
+                min_free_gb=float(body.get("min_free_gb", 60.0)),
+            )
+            return self._reply(code, obj)
+        if path == "/preload/stop":
+            st = stop_preload(wait_s=8.0)
+            return self._reply(200, {"status": "stopped", "preload_status": st})
         if path == "/evict":
             code, obj = evict_cached_model(body.get("model", ""))
             return self._reply(code, obj)

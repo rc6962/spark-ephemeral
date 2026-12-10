@@ -108,5 +108,5 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=amd64
-          cache-to: type=gha,mode=max,scope=amd64
+          cache-from: type=registry,ref=ghcr.io/${{ github.repository_owner }}/spark-ephemeral:buildcache-amd64
+          cache-to: type=registry,ref=ghcr.io/${{ github.repository_owner }}/spark-ephemeral:buildcache-amd64,mode=max
