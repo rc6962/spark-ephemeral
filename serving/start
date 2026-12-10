@@ -336,6 +336,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/glm53-q2xl" >&2; exit 3; }
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
@@ -344,7 +346,7 @@ case "$MODEL" in
       --model "$MODEL_FILE" \
       --alias glm-5.3-flash-unc \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c "$CTX" -np "$SLOTS" -b 2048 -ub 1024 \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -354,6 +356,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/qwen4-gguf" >&2; exit 3; }
     CTX="${SPARK_CTX:-262144}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
@@ -362,7 +366,7 @@ case "$MODEL" in
       --model "$MODEL_FILE" \
       --alias qwen4-35b-a3b-ablit \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c "$CTX" -np "$SLOTS" -b 2048 -ub 1024 \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -372,6 +376,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/fnext-gguf" >&2; exit 3; }
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
@@ -381,7 +387,7 @@ case "$MODEL" in
       --alias qwen3.8-flash-next-ablit \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "$CTX" -np "$SLOTS" \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS \
       --api-key "$KEY"
     ;;
   ds1017-staccs)
@@ -422,7 +428,9 @@ case "$MODEL" in
       RPC_PEERS="$(tr -d ' \n\r' < "$STATE_DIR/rpc_peers")"
     fi
     CTX="${SPARK_CTX:-131072}"
-    SLOTS="${SPARK_SLOTS:-1}"
+    SLOTS="${SPARK_SLOTS:-3}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     OFFLOAD_ARGS=(-ngl 999)
     if [ -n "$RPC_PEERS" ]; then
       OFFLOAD_ARGS=(--rpc "$RPC_PEERS" -ngl 999)
@@ -450,7 +458,7 @@ case "$MODEL" in
       "${MMPROJ_ARGS[@]}" \
       --host "$HOST_BIND" --port "$PORT" --api-key "$KEY" \
       --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "$CTX" -np "$SLOTS" \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS \
       --reasoning-effort "${SPARK_REASONING_EFFORT:-low}"
     ;;
   glm53-full)
@@ -465,6 +473,8 @@ case "$MODEL" in
     fi
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     OFFLOAD_ARGS=(-ngl 999)
     if [ -n "$RPC_PEERS" ]; then
       OFFLOAD_ARGS=(--rpc "$RPC_PEERS" -ngl 999)
@@ -483,7 +493,7 @@ case "$MODEL" in
       "${OFFLOAD_ARGS[@]}" \
       "${LAZY_ARGS[@]}" \
       --host "$HOST_BIND" --port "$PORT" \
-      -c "$CTX" -np "$SLOTS" -b 2048 -ub 1024 \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -505,6 +515,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/hy4-unc-gguf" >&2; exit 3; }
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
@@ -514,7 +526,7 @@ case "$MODEL" in
       --alias hy4-flash-unc \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "$CTX" -np "$SLOTS" \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS \
       --api-key "$KEY"
     ;;
   hy4-gguf)
@@ -523,6 +535,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/hy4-ablit-gguf" >&2; exit 3; }
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=()
     if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 80 ]; then
@@ -534,7 +548,7 @@ case "$MODEL" in
       --alias hy4-flash-ablit \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "$CTX" -np "$SLOTS" \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS \
       --api-key "$KEY"
     ;;
   mimo-gguf)
@@ -543,6 +557,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/mimo26-unc-gguf" >&2; exit 3; }
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=()
     if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 140 ]; then
@@ -554,7 +570,7 @@ case "$MODEL" in
       --alias mimo-v2.6-flash-ablit \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "$CTX" -np "$SLOTS" \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS \
       --api-key "$KEY"
     ;;
   nemo-gguf)
@@ -563,6 +579,8 @@ case "$MODEL" in
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/nemotron-super-ablit-gguf" >&2; exit 3; }
     CTX="${SPARK_CTX:-131072}"
     SLOTS="${SPARK_SLOTS:-1}"
+    CTX_TOTAL="$CTX"; KV_ARGS=""
+    [ "$SLOTS" -gt 1 ] && CTX_TOTAL=$((CTX * SLOTS)) && KV_ARGS="--kv-unified"
     populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
@@ -572,7 +590,7 @@ case "$MODEL" in
       --alias nemotron-3.5-super-ablit \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "$CTX" -np "$SLOTS" \
+      -c "$CTX_TOTAL" -np "$SLOTS" $KV_ARGS \
       --api-key "$KEY"
     ;;
   *)
