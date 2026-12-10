@@ -35,8 +35,8 @@ _EMBEDDED_MODELS = {
     },
     "nemo": {
         "repo": "armin1/Nemotron-3.5-Super-VL-120B-A12B-NVFP4-abliterated",
-        "size_gb": 70,
-        "backbone_gb": 70,
+        "size_gb": 75,
+        "backbone_gb": 75,
         "disk_min_gb": 150,
         "engine": "vllm",
         "served_name": "nemotron-3.5-super-vl",
@@ -112,6 +112,38 @@ _EMBEDDED_MODELS = {
         "disk_min_gb": 430,
         "engine": "llama.cpp",
         "served_name": "deepseek-v4.1-1017-orca",
+    },
+    "mimo-gguf": {
+        "repo": "AliceThirty/MiMo-V2.6-Flash-RL-UNCENSORED-gguf",
+        "size_gb": 169,
+        "backbone_gb": 72,
+        "disk_min_gb": 250,
+        "engine": "llama.cpp",
+        "served_name": "mimo-v2.6-flash-ablit",
+    },
+    "hy4-gguf": {
+        "repo": "mrfakename/Hy4-flash-abliterated-GGUF",
+        "size_gb": 123,
+        "backbone_gb": 87,
+        "disk_min_gb": 200,
+        "engine": "llama.cpp",
+        "served_name": "hy4-flash-ablit",
+    },
+    "nemo-gguf": {
+        "repo": "spiritfather/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-heretic-ara-i1-GGUF",
+        "size_gb": 67,
+        "backbone_gb": 67,
+        "disk_min_gb": 140,
+        "engine": "llama.cpp",
+        "served_name": "nemotron-3.5-super-ablit",
+    },
+    "nemo-ultra": {
+        "repo": "OpenYourMind/OpenYourMind-NVIDIA-Nemotron-3-Ultra-550B-A55B-abliterated-uncensored-NVFP4",
+        "size_gb": 353,
+        "backbone_gb": 353,
+        "disk_min_gb": 450,
+        "engine": "vllm",
+        "served_name": "nemotron-3-ultra-550b-ablit",
     },
 }
 
@@ -810,7 +842,7 @@ def rank_offers(executors, model_key, max_hr=1.25, min_dl=300.0, tier="secure", 
     size_gb = float(entry["size_gb"])
     disk_min_gb = float(entry.get("disk_min_gb") or (size_gb + 80.0))
     engine = _model_engine(model_key, entry).lower()
-    is_vllm = (engine == "vllm") or (model_key in ("qwen27", "nemo"))
+    is_vllm = (engine == "vllm") or (model_key in ("qwen27", "nemo", "nemo-ultra"))
 
     candidates = []
     warnings = []

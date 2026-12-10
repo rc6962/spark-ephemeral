@@ -104,6 +104,23 @@ host_mem_avail_gb() {
   awk '/MemAvailable:/ {printf "%d\n", $2 / 1048576}' /proc/meminfo 2>/dev/null || echo 0
 }
 
+populate_llama_fit_args() {
+  local bin="$1"
+  local ctx="$2"
+  local min_ctx=131072
+  [ "$ctx" -lt "$min_ctx" ] 2>/dev/null && min_ctx="$ctx"
+  local help_out=""
+  help_out="$("$bin" --help 2>&1 || true)"
+  FIT_ARGS=(-ngl 999)
+  if [[ "$help_out" == *"--fit"* ]]; then
+    if [[ "$help_out" == *"-fitc"* || "$help_out" == *"--fit-ctx"* ]]; then
+      FIT_ARGS=(-ngl 999 --fit on -fitc "$min_ctx")
+    else
+      FIT_ARGS=(-ngl 999 --fit on)
+    fi
+  fi
+}
+
 ensure_engram_symlink() {
   local dir="$1"
   local s1="" sdir="" engram="" target=""
@@ -171,6 +188,11 @@ case "$MODEL" in
       fi
       UTIL="${QWEN27_UTIL:-${UTIL:-0.85}}"
       [ "$CO_RES" = "1" ] && UTIL="${QWEN27_CO_UTIL:-0.40}"
+      if [ "$GPU0_VRAM_MIB" -ge 45000 ] 2>/dev/null; then
+        CTX="${QWEN27_CTX:-262144}"
+      else
+        CTX="${QWEN27_CTX:-131072}"
+      fi
       if [ "$GPU0_VRAM_MIB" -ge 28000 ] 2>/dev/null; then
         TP_SIZE=1
       else
@@ -180,6 +202,7 @@ case "$MODEL" in
     else
       LOAD_FMT_ARGS=(--load-format fastsafetensors)
       UTIL="${QWEN27_UTIL:-0.45}"
+      CTX="${QWEN27_CTX:-131072}"
       [ "$CO_RES" = "1" ] && UTIL="${QWEN27_CO_UTIL:-0.22}"
     fi
     exec "$VLLM_BIN" serve /workspace/models/qwen38-27b-ablit-nvfp4 \
@@ -188,7 +211,7 @@ case "$MODEL" in
       "${TP_ARGS[@]}" \
       --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8, 16]}' \
       --distributed-executor-backend mp --enable-sleep-mode \
-      --max-model-len 131072 --kv-cache-dtype fp8 \
+      --max-model-len "$CTX" --kv-cache-dtype fp8 \
       --gpu-memory-utilization "$UTIL" --max-num-seqs 8 --max-num-batched-tokens 8192 \
       --enable-prefix-caching --enable-chunked-prefill --language-model-only \
       --enable-auto-tool-choice --tool-call-parser qwen3_coder --reasoning-parser qwen3 \
@@ -236,6 +259,38 @@ case "$MODEL" in
       --tool-call-parser qwen3_coder --reasoning-parser nemotron_v3 \
       --enable-auto-tool-choice
     ;;
+  nemo-ultra)
+    cd /workspace
+    VLLM_BIN="$(find_vllm_bin)" || { echo "vllm binary not found" >&2; exit 3; }
+    VLLM_VENV_ACTIVATE="$(dirname "$VLLM_BIN")/activate"
+    [ -f "$VLLM_VENV_ACTIVATE" ] && source "$VLLM_VENV_ACTIVATE"
+    VLLM_PY="$(dirname "$VLLM_BIN")/python3"
+    [ -x "$VLLM_PY" ] || VLLM_PY="$(dirname "$VLLM_BIN")/python"
+    [ -x "$VLLM_PY" ] || VLLM_PY="$PY_BIN"
+    export HF_HOME=/workspace/.hf_home HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+    export VLLM_CACHE_ROOT=/workspace/.vllm_cache TORCHINDUCTOR_CACHE_DIR=/workspace/.cache/torchinductor TRITON_CACHE_DIR=/workspace/.cache/triton
+    export VLLM_API_KEY="$KEY"
+    export VLLM_USE_FLASHINFER_MOE_FP4=1 VLLM_NVFP4_GEMM_BACKEND=marlin
+    LOAD_FMT_ARGS=()
+    if "$VLLM_PY" -c "import fastsafetensors" >/dev/null 2>&1; then
+      LOAD_FMT_ARGS=(--load-format fastsafetensors)
+    fi
+    UTIL="${NEMO_ULTRA_UTIL:-${UTIL:-0.90}}"
+    CTX="${NEMO_ULTRA_CTX:-262144}"
+    exec "$VLLM_BIN" serve /workspace/models/nemotron-ultra-550b-nvfp4 \
+      --served-model-name nemotron-3-ultra-550b-ablit --host "$HOST_BIND" --port "$PORT" \
+      "${LOAD_FMT_ARGS[@]}" \
+      --tensor-parallel-size "$GPU_COUNT" \
+      --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8, 16]}' \
+      --distributed-executor-backend mp --enable-sleep-mode \
+      --trust-remote-code --max-model-len "$CTX" \
+      --gpu-memory-utilization "$UTIL" --kv-cache-dtype fp8 \
+      --mamba_ssm_cache_dtype float32 \
+      --max-num-seqs 8 --max-num-batched-tokens 4096 \
+      --enable-prefix-caching --enable-chunked-prefill \
+      --tool-call-parser qwen3_coder --reasoning-parser nemotron_v3 \
+      --enable-auto-tool-choice
+    ;;
   fnext)
     RECIPES_DIR="$(resolve_recipes_dir)"
     RECIPE_HOME="$(resolve_engine_dir qwen4exp-tabby)"
@@ -279,8 +334,9 @@ case "$MODEL" in
     LLAMA_BIN="$(find_llama_bin llama-server)"
     MODEL_FILE="$(find_first_gguf /workspace/models/glm53-q2xl)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/glm53-q2xl" >&2; exit 3; }
-    FIT_ARGS=(-ngl 999)
-    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
@@ -288,7 +344,7 @@ case "$MODEL" in
       --model "$MODEL_FILE" \
       --alias glm-5.3-flash-unc \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c 65536 -np 1 -b 2048 -ub 1024 \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c "$CTX" -np "$SLOTS" -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -296,8 +352,9 @@ case "$MODEL" in
     LLAMA_BIN="$(find_llama_bin llama-server)"
     MODEL_FILE="$(find_first_gguf /workspace/models/qwen4-gguf)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/qwen4-gguf" >&2; exit 3; }
-    FIT_ARGS=(-ngl 999)
-    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    CTX="${SPARK_CTX:-262144}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
@@ -305,7 +362,7 @@ case "$MODEL" in
       --model "$MODEL_FILE" \
       --alias qwen4-35b-a3b-ablit \
       --host "$HOST_BIND" --port "$PORT" \
-      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c 65536 -np 4 -b 2048 -ub 1024 \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" -c "$CTX" -np "$SLOTS" -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -313,8 +370,9 @@ case "$MODEL" in
     LLAMA_BIN="$(find_llama_bin llama-server)"
     MODEL_FILE="$(find_first_gguf /workspace/models/fnext-gguf)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/fnext-gguf" >&2; exit 3; }
-    FIT_ARGS=(-ngl 999)
-    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
@@ -323,7 +381,7 @@ case "$MODEL" in
       --alias qwen3.8-flash-next-ablit \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "${SPARK_CTX:-65536}" -np "${SPARK_SLOTS:-2}" \
+      -c "$CTX" -np "$SLOTS" \
       --api-key "$KEY"
     ;;
   ds1017-staccs)
@@ -363,11 +421,14 @@ case "$MODEL" in
     if [ -z "$RPC_PEERS" ] && [ -f "$STATE_DIR/rpc_peers" ]; then
       RPC_PEERS="$(tr -d ' \n\r' < "$STATE_DIR/rpc_peers")"
     fi
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
     OFFLOAD_ARGS=(-ngl 999)
     if [ -n "$RPC_PEERS" ]; then
       OFFLOAD_ARGS=(--rpc "$RPC_PEERS" -ngl 999)
-    elif llama_supports_fit "$LLAMA_BIN"; then
-      OFFLOAD_ARGS=(-ngl 999 --fit on)
+    else
+      populate_llama_fit_args "$LLAMA_BIN" "$CTX"
+      OFFLOAD_ARGS=("${FIT_ARGS[@]}")
     fi
     LAZY_ARGS=()
     if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 135 ]; then
@@ -389,7 +450,7 @@ case "$MODEL" in
       "${MMPROJ_ARGS[@]}" \
       --host "$HOST_BIND" --port "$PORT" --api-key "$KEY" \
       --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "${SPARK_CTX:-32768}" -np "${SPARK_SLOTS:-1}" \
+      -c "$CTX" -np "$SLOTS" \
       --reasoning-effort "${SPARK_REASONING_EFFORT:-low}"
     ;;
   glm53-full)
@@ -402,19 +463,27 @@ case "$MODEL" in
     if [ -z "$RPC_PEERS" ] && [ -f "$STATE_DIR/rpc_peers" ]; then
       RPC_PEERS="$(tr -d ' \n\r' < "$STATE_DIR/rpc_peers")"
     fi
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
     OFFLOAD_ARGS=(-ngl 999)
     if [ -n "$RPC_PEERS" ]; then
       OFFLOAD_ARGS=(--rpc "$RPC_PEERS" -ngl 999)
-    elif llama_supports_fit "$LLAMA_BIN"; then
-      OFFLOAD_ARGS=(-ngl 999 --fit on)
+    else
+      populate_llama_fit_args "$LLAMA_BIN" "$CTX"
+      OFFLOAD_ARGS=("${FIT_ARGS[@]}")
+    fi
+    LAZY_ARGS=(-lm mmap)
+    if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 140 ]; then
+      LAZY_ARGS=(-lm none --lazy-mode off)
     fi
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias "$ALIAS" \
       "${OFFLOAD_ARGS[@]}" \
+      "${LAZY_ARGS[@]}" \
       --host "$HOST_BIND" --port "$PORT" \
-      -lm mmap -c 32768 -np 2 -b 2048 -ub 1024 \
+      -c "$CTX" -np "$SLOTS" -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -434,8 +503,9 @@ case "$MODEL" in
     LLAMA_BIN="$(find_llama_bin llama-server)"
     MODEL_FILE="$(find_first_gguf /workspace/models/hy4-unc-gguf)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/hy4-unc-gguf" >&2; exit 3; }
-    FIT_ARGS=(-ngl 999)
-    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
     LAZY_ARGS=(-lm none)
     llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
@@ -444,7 +514,65 @@ case "$MODEL" in
       --alias hy4-flash-unc \
       --host "$HOST_BIND" --port "$PORT" \
       "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
-      -c "${SPARK_CTX:-65536}" -np "${SPARK_SLOTS:-1}" \
+      -c "$CTX" -np "$SLOTS" \
+      --api-key "$KEY"
+    ;;
+  hy4-gguf)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/hy4-ablit-gguf)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/hy4-ablit-gguf" >&2; exit 3; }
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
+    LAZY_ARGS=()
+    if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 80 ]; then
+      LAZY_ARGS=(-lm none --lazy-mode off)
+    fi
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias hy4-flash-ablit \
+      --host "$HOST_BIND" --port "$PORT" \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      -c "$CTX" -np "$SLOTS" \
+      --api-key "$KEY"
+    ;;
+  mimo-gguf)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/mimo26-unc-gguf)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/mimo26-unc-gguf" >&2; exit 3; }
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
+    LAZY_ARGS=()
+    if llama_supports_lazy_mode "$LLAMA_BIN" && [ "$(host_mem_avail_gb)" -ge 140 ]; then
+      LAZY_ARGS=(-lm none --lazy-mode off)
+    fi
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias mimo-v2.6-flash-ablit \
+      --host "$HOST_BIND" --port "$PORT" \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      -c "$CTX" -np "$SLOTS" \
+      --api-key "$KEY"
+    ;;
+  nemo-gguf)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/nemotron-super-ablit-gguf)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/nemotron-super-ablit-gguf" >&2; exit 3; }
+    CTX="${SPARK_CTX:-131072}"
+    SLOTS="${SPARK_SLOTS:-1}"
+    populate_llama_fit_args "$LLAMA_BIN" "$CTX"
+    LAZY_ARGS=(-lm none)
+    llama_supports_lazy_mode "$LLAMA_BIN" && LAZY_ARGS=(-lm none --lazy-mode off)
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias nemotron-3.5-super-ablit \
+      --host "$HOST_BIND" --port "$PORT" \
+      "${FIT_ARGS[@]}" "${LAZY_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      -c "$CTX" -np "$SLOTS" \
       --api-key "$KEY"
     ;;
   *)

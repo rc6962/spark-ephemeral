@@ -785,7 +785,7 @@ def supports_ram_offload(model):
     return (
         model.startswith("ds1017-")
         or model.startswith("glm")
-        or model in ("hy4", "fnext-gguf")
+        or model in ("hy4", "hy4-gguf", "fnext-gguf", "mimo-gguf", "nemo-gguf", "qwen4-gguf")
     )
 
 

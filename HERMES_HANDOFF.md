@@ -15,7 +15,7 @@ Hermes Gateway / Termux (~/liumctl.py)
   ├── SSH Control Channel (secrets delivered strictly via stdin, umask 077)
   │     ├── Uploads /workspace/.vllm_api_key + /workspace/.env
   │     ├── Runs /opt/spark/bin/lium-bootstrap.sh
-  │     └── Calls spark-swapd (127.0.0.1:18010): /health, /pull, /swap, /evict, /drain
+  │     └── Calls spark-swapd (127.0.0.1:18010): /health, /pull, /preload, /swap, /evict, /drain
   │
   └── Inference Data Plane (OpenAI-compatible /v1 on port 18000)
         ├── Tailscale Mesh (recommended): http://<tailnet_ip>:18000/v1 (or http://lium-spark:18000/v1)
@@ -24,11 +24,16 @@ Hermes Gateway / Termux (~/liumctl.py)
 ```
 
 ### Container Stack (`ghcr.io/rc6962/spark-ephemeral:amd64`)
-- **Base & Inference Engines:** x86_64 CUDA 13.0 image pre-baked with `vLLM` (NVFP4 dense/MoE VRAM-resident models) and `llama.cpp` (`llama-server` with multi-GPU CUDA + `--fit on` automatic VRAM/RAM offload for large MoE GGUFs).
+- **Base & Inference Engines:** x86_64 CUDA 13.0 image pre-baked with `vLLM` (NVFP4 dense/MoE VRAM-resident models) and `llama.cpp` `b13132` (`llama-server` with multi-GPU CUDA, `--fit on -fitc 131072`, and `-lm none --lazy-mode off` when RAM permits so Lium's `gocryptfs`-encrypted `/workspace` never thrashes FUSE reads during token generation).
 - **Fast Weight Transfer:** `pfetch` (pure-stdlib parallel ranged downloader with `hf_transfer` / `huggingface_hub` fallback), automatic Engram shard-6 symlink handling for DS 4.1 1017 repos, plus `evict.py` (`posix_fadvise` page-cache eviction) to prevent Linux page cache OOMs during large MoE swaps.
-- **Control Plane (`spark-swapd` v5 on `127.0.0.1:18010`):** Direct/supervisor process manager exposing authenticated `/health` (including `cached_models`, `gpus`, `disk_free_gb`, `tailscale`, `pull_status`), async `/pull` (pull a second model in the background while the active model keeps serving), `/swap`, `/evict` (and `DELETE /cache/<model>`), `/drain`, and `/activity`.
+- **Control Plane (`spark-swapd` v5 on `127.0.0.1:18010`):** Direct/supervisor process manager exposing authenticated `/health` (including `cached_models`, `gpus`, `disk_free_gb`, `tailscale`, `pull_status`, `preload_status`), async `/pull`, sequential background `/preload` + `/preload/stop` (auto-yields on `/swap`), `/swap`, `/evict` (and `DELETE /cache/<model>`), `/drain`, and `/activity`.
 - **OpenAI Endpoint (`:18000`):** Bound via `SPARK_BIND_HOST=0.0.0.0` (set by `lium-bootstrap.sh`), exposing `/v1/models` and `/v1/chat/completions` behind `Authorization: Bearer <SPARK_API_KEY>`, updating `last_activity_ts` on inference requests for `idle-reaper`.
 - **Networking (`tailscaled`):** Bundled Tailscale daemon supporting both kernel TUN mode and unprivileged container `userspace` mode (`tailscale serve --bg --tcp=18000 tcp://127.0.0.1:18000`).
+
+### Hard Operational Rules (Read Before Running Pods)
+- **Never use Lium Volumes / `s3fs` for model weights:** Lium Volumes live on AWS S3 while pods are outside AWS, so reading weights triggers ~`$0.09/GB` egress (~`$16.50` per `184 GB` read) and `s3fs` routinely hangs in `D`-state on `100+ GB` models. Always pull directly via `liumctl.py` / `pfetch` from HuggingFace (`$0` storage, `$0` egress, measured `417–454 MB/s`).
+- **No stop/pause state on Lium:** Pods bill every second until destroyed. Always keep `--hours N` set on `spawn`, and run `python3 ~/liumctl.py destroy --all` + confirm `Active Pods: 0` / `$0.0000/hr` via `balance` as soon as a session ends.
+- **Minimum 128K context floor (`>= 131072`):** Every single model defaults to at least **128K (`131072`) or native 256K (`262144`) per slot** (`SPARK_SLOTS=1`, `--fit on -fitc 131072` on `llama.cpp`, `--max-model-len` >= `131072` on `vLLM`). Do not drop below `131072`.
 
 ### Security & Secret Handling
 - No keys or tokens are baked into the Docker image or repo.
@@ -54,7 +59,10 @@ Hermes Gateway / Termux (~/liumctl.py)
 
 ## 3. Zero-Click Tailscale Setup & Connectivity Fallbacks
 
-### Option A: Zero-Click Tailscale (Recommended)
+### Option A: Zero-Click Tailscale (Already Configured & Active)
+> `~/.hermes/.ts_authkey` is installed locally (`0600`). Every `liumctl.py spawn` automatically injects `TAILSCALE_AUTHKEY` via stdin into `/workspace/.env` and brings the pod onto your Tailnet as `http://lium-spark:18000/v1` (zero interactive login required).
+
+To rotate or regenerate the key later:
 1. In the Tailscale Admin Console (**Settings → Keys → Generate auth key**), create a key with **both** **Reusable** and **Ephemeral** checked.
 2. Save it locally with strict permissions:
    ```bash
@@ -225,14 +233,35 @@ providers:
     reasoning_effort: low
     discover_models: true
     models:
-      qwen3.8-27b-ablit:
-        name: Qwen 3.8 27B Abliterated (NVFP4)
-        reasoning_effort: low
       qwen4-35b-a3b-ablit:
-        name: Qwen4 35B-A3B Abliterated (GGUF)
+        name: Qwen4 35B-A3B Abliterated (GGUF, 256K ctx)
+        reasoning_effort: low
+      qwen3.8-27b-ablit:
+        name: Qwen 3.8 27B Abliterated (NVFP4, 256K/128K ctx)
+        reasoning_effort: low
+      qwen3.8-flash-next-ablit:
+        name: Qwen 3.8 Flash-Next Abliterated (GGUF, 128K ctx)
         reasoning_effort: low
       deepseek-v4.1-1017-coder:
-        name: DeepSeek V4.1 1017 Coder (GGUF)
+        name: DeepSeek V4.1 1017 Coder (GGUF, 128K ctx)
+        reasoning_effort: low
+      mimo-v2.6-flash-ablit:
+        name: MiMo V2.6 Flash Abliterated (MXFP4 GGUF, 128K ctx)
+        reasoning_effort: low
+      hy4-flash-ablit:
+        name: HY4 Flash Abliterated (IQ4_XS-E4 GGUF, 128K ctx)
+        reasoning_effort: low
+      nemotron-3.5-super-ablit:
+        name: Nemotron 3.5 Super 120B Abliterated (i1-IQ4_XS GGUF, 128K ctx)
+        reasoning_effort: low
+      nemotron-3.5-super-vl:
+        name: Nemotron 3.5 Super VL 120B Abliterated (NVFP4 vLLM, 128K ctx)
+        reasoning_effort: low
+      nemotron-3-ultra-550b-ablit:
+        name: Nemotron 3 Ultra 550B Abliterated (NVFP4 vLLM, 256K ctx)
+        reasoning_effort: low
+      glm-5.3-flash-unc:
+        name: GLM 5.3 Flash Uncensored (IQ2_XXS GGUF, 128K ctx)
         reasoning_effort: low
 ```
 *(Or use `custom_providers` with `base_url: http://<tailnet_ip>:18000/v1`, `key_env: SPARK_API_KEY`, `discover_models: true`, keeping model IDs slash-free.)*
@@ -253,32 +282,38 @@ openai-compatibility:
 
 > Authoritative values loaded dynamically from `~/spark-ephemeral/serving/models.json` (`python3 ~/liumctl.py models`).
 
-| Catalog Key | Served Name | Engine | Weights (`size_gb`) | Backbone (`backbone_gb`) | Min Disk | Typical Lium Hardware Fit |
-|---|---|---|---:|---:|---:|---|
-| `qwen27` | `qwen3.8-27b-ablit` | `vllm` | 20 GB | 20 GB | 100 GB | 1× 24–48 GB GPU (`~$0.16–$0.42/hr`, e.g. RTX 3090 / L40 / A6000) |
-| `qwen4-gguf` | `qwen4-35b-a3b-ablit` | `llama.cpp` | 37 GB | 37 GB | 100 GB | 1× L40 / A6000 45–48 GB (`~$0.33–$0.42/hr`) |
-| `fnext-gguf` | `qwen3.8-flash-next-ablit` | `llama.cpp` | 86 GB | 86 GB | 150 GB | 2× L40 / A6000 (`~$0.66–$0.84/hr`) or 1× RTX PRO 6000 96 GB (`~$1.19–$1.25/hr`) |
-| `nemo` | `nemotron-3.5-super-vl` | `vllm` | 70 GB | 70 GB | 150 GB | 1× A100 80 GB (`~$0.81/hr`) or 2× L40 / A6000 (`~$0.66–$0.84/hr`) |
-| `glm` | `glm-5.3-flash-unc` | `llama.cpp` | 102 GB | 102 GB | 180 GB | 3× RTX 4090 48 GB / 2× A6000 (`~$0.84–$1.29/hr`) or 1× 48 GB + RAM offload |
-| `hy4` | `hy4-flash-unc` | `maya` / `llama.cpp` | 108 GB | 115 GB | 190 GB | 3× RTX 4090 48 GB / 2× L40S (`~$0.90–$1.29/hr`) or 1× 48 GB + RAM offload |
-| `glm53-full` | `glm-5.3-full-ablit` | `llama.cpp-rpc` | 217 GB | 217 GB | 300 GB | Multi-GPU (`>=256 GB` VRAM+RAM; e.g. 1–2× L40S/A6000 + >=256 GB host RAM) |
-| `ds1017-coder` | `deepseek-v4.1-1017-coder` | `llama.cpp` | 184 GB | 72 GB | 260 GB | **2× L40 / A6000 (`90–96 GB` VRAM, fits 72 GB backbone!) + >=128 GB RAM (`~$0.66–$0.84/hr`)** |
-| `ds1017-abiray` | `deepseek-v4.1-1017-abiray` | `llama.cpp-rpc` | 250 GB | 139 GB | 340 GB | 3× 48 GB GPU (144 GB VRAM) or 1–2× 48 GB GPU + >=256 GB RAM (`~$0.42–$1.29/hr`) |
-| `ds1017-atomic` | `deepseek-v4.1-1017-atomic` | `llama.cpp-rpc` | 335 GB | 200 GB | 420 GB | High-RAM L40S / A6000 / multi-GPU node (`VRAM + RAM >= 359 GB`, `~$0.45–$1.25/hr`) |
-| `ds1017-orca` | `deepseek-v4.1-1017-orca` | `llama.cpp` | 347 GB | 236 GB | 430 GB | High-RAM L40S / A6000 / multi-GPU node (`VRAM + RAM >= 371 GB`, e.g. L40S 2 TB RAM `~$0.45–$0.90/hr`) |
+| Catalog Key | Served Name | Engine | Default Context | Weights (`size_gb`) | Backbone (`backbone_gb`) | Min Disk | Typical Lium Hardware Fit |
+|---|---|---|---:|---:|---:|---:|---|
+| `qwen27` | `qwen3.8-27b-ablit` | `vllm` | `256K` (`>=48GB` VRAM) / `128K` | 20 GB | 20 GB | 100 GB | 1× 24–48 GB GPU (`~$0.16–$0.42/hr`, e.g. RTX 3090 / L40 / A6000) |
+| `qwen4-gguf` | `qwen4-35b-a3b-ablit` | `llama.cpp` | `256K` (1 slot) | 37 GB | 37 GB | 100 GB | 1× L40 / A6000 45–48 GB (`~$0.33–$0.42/hr`) |
+| `nemo-gguf` | `nemotron-3.5-super-ablit` | `llama.cpp` | `128K` | 67 GB | 67 GB | 140 GB | **1× A100 80GB PCIe (`~$0.80/hr`, full VRAM fit, no JIT delay)** or 48 GB + RAM |
+| `nemo` | `nemotron-3.5-super-vl` | `vllm` | `128K` | 75 GB | 75 GB | 150 GB | 1× RTX PRO 6000 96 GB or A100 80 GB (`~$0.80–$1.20/hr`, FP4/Marlin) |
+| `nemo-ultra` | `nemotron-3-ultra-550b-ablit` | `vllm` | `256K` | 353 GB | 353 GB | 450 GB | Multi-GPU Blackwell/Hopper `>=384 GB` VRAM (e.g. 8× H100 / 4–6× PRO 6000) |
+| `fnext-gguf` | `qwen3.8-flash-next-ablit` | `llama.cpp` | `128K` | 86 GB | 86 GB | 150 GB | 1× RTX PRO 6000 96 GB / 2× A6000 / 1× A100 + RAM (`~$0.80–$1.25/hr`) |
+| `glm` | `glm-5.3-flash-unc` | `llama.cpp` | `128K` | 102 GB | 102 GB | 180 GB | 3× RTX 4090 48 GB / 2× A6000 (`~$0.84–$1.29/hr`) or 1× 48 GB + RAM offload |
+| `hy4-gguf` | `hy4-flash-ablit` | `llama.cpp` | `128K` | 123 GB | 87 GB | 200 GB | **1× PRO 6000 96 GB or 1× A100 80 GB + RAM (`~$0.80–$1.25/hr`; `IQ4_XS-E4` avoids `llama.cpp` `F8_E4M3` bug)** |
+| `hy4` | `hy4-flash-unc` | `maya` / `llama.cpp` | `128K` | 108 GB | 115 GB | 190 GB | Vast/Project Maya Spark (`alesha-pro` repo; use `hy4-gguf` on Lium) |
+| `mimo-gguf` | `mimo-v2.6-flash-ablit` | `llama.cpp` | `128K` | 169 GB | 72 GB | 250 GB | **1× A100 80GB (`~$0.80/hr`) + >=128 GB RAM** (`MXFP4` GGUF of `dealignai` 99.69% compliance build) |
+| `glm53-full` | `glm-5.3-full-ablit` | `llama.cpp-rpc` | `128K` | 217 GB | 217 GB | 300 GB | Multi-GPU (`>=256 GB` VRAM+RAM; e.g. 1–2× L40S/A6000 + >=256 GB host RAM) |
+| `ds1017-coder` | `deepseek-v4.1-1017-coder` | `llama.cpp` | `128K` | 184 GB | 72 GB | 260 GB | **1× A100 80GB PCIe (`~$0.80–$0.81/hr`, `4+ Gbps` DL) + >=128 GB RAM (verified live)** |
+| `ds1017-abiray` | `deepseek-v4.1-1017-abiray` | `llama.cpp-rpc` | `128K` | 250 GB | 139 GB | 340 GB | 3× 48 GB GPU (144 GB VRAM) or 1–2× 48 GB GPU + >=256 GB RAM (`~$0.42–$1.29/hr`) |
+| `ds1017-atomic` | `deepseek-v4.1-1017-atomic` | `llama.cpp-rpc` | `128K` | 335 GB | 200 GB | 420 GB | High-RAM L40S / A6000 / multi-GPU node (`VRAM + RAM >= 359 GB`, `~$0.45–$1.25/hr`) |
+| `ds1017-orca` | `deepseek-v4.1-1017-orca` | `llama.cpp` | `128K` | 347 GB | 236 GB | 430 GB | High-RAM L40S / A6000 / multi-GPU node (`VRAM + RAM >= 371 GB`, e.g. L40S 2 TB RAM `~$0.45–$0.90/hr`) |
+
+*(Note: `hy4` (`alesha-pro`) targets Project Maya on Vast, so `hy4-gguf` (`mrfakename/Hy4-flash-abliterated-GGUF`, `IQ4_XS-E4` with `IQ4_NL` Engram — avoiding `llama.cpp`'s upstream `F8_E4M3` scale assertion) is the standard Lium `Hy4-flash` target. Similarly `nemo` / `nemo-gguf` serve the 120B abliterated Super build for `1× A100 80GB` (`~$0.80/hr`), while `nemo-ultra` serves the 550B `OpenYourMind` NVFP4 build requiring `>=384 GB` multi-GPU VRAM.)*
 
 ### Honest Trade-Off: `7api.st` vs. Self-Hosted DS 4.1 1017 GGUFs on Lium
 Hermes already has `providers.orders-7api` configured (`https://7api.st/v1`, `deepseek-v4.1-flash-1017-abliterated`). Be realistic about when to use each:
 
 - **`7api.st` Advantages:**
-  - **Zero spin-up & zero weight pull:** Instant first token vs. pulling 184–347 GB of GGUF shards (which takes ~8–20 minutes even on a 2–3.8 Gbps Lium host, and 45+ minutes on a 500 Mbps host).
+  - **Zero spin-up & zero weight pull:** Instant first token vs. pulling 184–347 GB of GGUF shards (which takes ~7 min on a `4+ Gbps` A100 node and 45+ minutes on a 500 Mbps host).
   - **Higher throughput & precision:** Served from full multi-GPU clusters rather than Q2/IQ2 GGUF quantization with MoE experts offloaded to DDR4/DDR5 system RAM over PCIe.
-  - **No 15-minute minimum rental floor:** Short 2-minute tasks don't pay for download + boot overhead.
+  - **No minimum warmup/pull overhead:** Short 2-minute tasks don't pay for download + boot overhead.
 - **Self-Hosted Lium DS 4.1 1017 GGUFs Advantages:**
   - **Complete privacy & single-tenant isolation:** Prompts/code stay strictly on your ephemeral container over your Tailnet with zero third-party API logging or rate limits.
-  - **Exact quant & variant control:** Run specific community uncensored/coding quants (`ds1017-coder`, `ds1017-abiray`, `ds1017-atomic`, `ds1017-orca`) not exposed by hosted APIs (`serving/start` defaults to `--reasoning-effort low` for `ds1017-*`).
-  - **Predictable hourly cap:** `ds1017-coder` (184 GB total, 72 GB backbone) fits its entire dense/attention backbone inside a 2× L40 / 2× A6000 (`~$0.66–$0.84/hr`) or 1× RTX PRO 6000 (`96 GB`), offloading only MoE experts to RAM, while larger variants (`ds1017-abiray`/`atomic`/`orca`) run on high-RAM L40S/A6000 nodes (`~$0.45–$1.25/hr`) regardless of token volume.
-- **Practical Rule of Thumb:** Use `7api.st` (or fast VRAM-resident `qwen27` / `qwen4-gguf`) for quick ad-hoc sessions under ~20 minutes. Spawn a self-hosted DS 4.1 1017 pod on Lium (preferring `ds1017-coder` on `>= 2 Gbps` hosts via `--min-dl 2000`) when doing long, private, high-volume coding/agent sessions.
+  - **Exact quant & variant control:** Run specific community uncensored/coding quants (`ds1017-coder`, `ds1017-abiray`, `ds1017-atomic`, `ds1017-orca`) not exposed by hosted APIs (`serving/start` defaults to `--reasoning-effort low` for `ds1017-*` and `128K` context floor `-fitc 131072`).
+  - **Predictable hourly cap:** `ds1017-coder` (184 GB total, 72 GB backbone) fits its entire dense/attention backbone inside a **1× A100 80GB PCIe (`~$0.80–$0.81/hr`)** + >=128 GB host RAM (measured **51.8–51.9 tok/s** decode), while larger variants (`ds1017-abiray`/`atomic`/`orca`) run on high-RAM L40S/A6000 nodes (`~$0.45–$1.25/hr`) regardless of token volume.
+- **Practical Rule of Thumb:** Use `7api.st` (or fast VRAM-resident `qwen27` / `qwen4-gguf`) for quick ad-hoc sessions under ~20 minutes. Spawn a self-hosted pod on Lium (preferring `1x A100 80GB PCIe` via `--min-dl 2000`) when doing long, private, high-volume coding/agent sessions.
 
 ---
 
