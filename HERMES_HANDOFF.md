@@ -338,3 +338,32 @@ Executed end-to-end on Lium pod `548f3950` (`9dd463fa`, `1x NVIDIA A100 80GB PCI
 | `qwen4-gguf` (`qwen4-35b-a3b-ablit`) | `llama.cpp` `b13132` (`-lm none --lazy-mode off`) | **76.4s** @ **454.3 MB/s** (`33.8 GB` payload) | **47.8s** (cached) / **47.1s** (from `qwen27`) / **94.0s** (from `ds1017-coder`) | **65.6–232.8 tok/s** | **109.4–111.2 tok/s** | `24,740 MiB` VRAM; fixing `--lazy-mode off` lifted speed from `2.9` -> `111 tok/s` |
 | `qwen27` (`qwen3.8-27b-ablit`) | `vLLM` `0.35.0` (`MarlinNvFp4`) | **44.7s** @ **~460 MB/s** (`20.59 GB`, background preload) | **324.9s** cold (incl. ~250s one-time FlashInfer JIT compile) | — | **54.9–55.7 tok/s** | `67,232 MiB` VRAM; preloaded with zero downtime on `qwen4-gguf` |
 | `ds1017-coder` (`deepseek-v4.1-1017-coder`) | `llama.cpp` `b13132` (`-lm none --lazy-mode off`) | **420.7s** (7m 01s) @ **417.5 MB/s** (`171.1 GiB` counted) | **384.7s** load (`814.7s` cold pull+load) | **2.38 tok/s** cold / **144.9 tok/s** warm | **51.8–51.9 tok/s** | `69,584 MiB` VRAM + `111 GiB` RAM (Engram resident); non-refusal creative prompt passed |
+
+---
+
+## 8. Project Status & Open Items (handoff snapshot, 2026-12-10)
+
+### State
+- Repo `rc6962/spark-ephemeral`, branch `main`, commit `8bb8913`; CI run `48549075127` succeeded (amd64 + arm64). Image `ghcr.io/rc6962/spark-ephemeral:amd64` is anonymously pullable.
+- `~/liumctl.py` is synced from the repo. No pods running (`Active Pods: 0`, `$0.0000/hr`, balance `$4.8480` at last check).
+- Pod choice is automatic: `liumctl.py offers` / `spawn` ranks Lium offers by price, download speed and reliability, filtered by disk and VRAM+RAM needed for the model.
+
+### Naming note
+`spark-*` names (`spark-swapd`, `SPARK_API_KEY`, repo name) are leftovers from the original DGX Spark project. They are internal names only. Spark/Vast-only catalog entries, not for Lium: `fnext`, `mimo`, `mimo-batch2`, `hy4`, `ds1017-staccs`, `co:qwen27+fnext`. Use the `-gguf` variants on Lium.
+
+### Verified vs. untested
+- Live-tested on a 1x A100 80GB Lium pod: `qwen4-gguf`, `qwen27`, `ds1017-coder` (see Section 7). Only `ds1017-coder` got a non-refusal prompt.
+- Config/offers/dry-run only, never started live: `mimo-gguf`, `hy4-gguf`, `nemo-gguf`, `nemo`, `nemo-ultra`, `fnext-gguf`, `glm`, `glm53-full`, `ds1017-abiray/atomic/orca`.
+- "Abliterated/uncensored" status is per the HF repo descriptions, not tested by us. `nemo-gguf` is a "heretic" build.
+
+### Default contexts (from serving/start)
+256K: `qwen4-gguf`, `nemo-ultra`, `qwen27` (GPU >= 45 GB VRAM). 128K: everything else (`qwen27` on smaller GPUs, `fnext-gguf`, `ds1017-*`, `glm*`, `hy4-gguf`, `mimo-gguf`, `nemo-gguf`, `nemo`). `nemo` drops to 32K only in co-resident mode.
+
+### Open decisions
+1. Use native context via `llama.cpp` `-c 0` with `--fit on -fitc 131072`. Needs a small fix first: `populate_llama_fit_args` would set the floor to 0 if `SPARK_CTX=0`. vLLM models cannot auto-shrink and keep fixed values.
+2. `ds1017-*` currently pass `--reasoning-effort low`; remove for DeepSeek's untouched default if wanted.
+3. Optional: rename `spark-*` to something Lium-neutral (touches pod code; low priority).
+4. Test the untested models live on a cheap pod, one at a time, and destroy after.
+
+### Rules
+Never use Lium Volumes for weights. No stop state: always `destroy` and confirm `Active Pods: 0`. Never print or commit keys.
