@@ -3,6 +3,7 @@
     "repo": "sakamakismile/Huihui-Qwen3.8-27B-abliterated-NVFP4",
     "dir": "/workspace/models/qwen38-27b-ablit-nvfp4",
     "size_gb": 20,
+    "backbone_gb": 20,
     "disk_min_gb": 100,
     "floor_gb": 35,
     "nodes": 1,
@@ -13,6 +14,7 @@
     "repo": "armin1/Nemotron-3.5-Super-VL-120B-A12B-NVFP4-abliterated",
     "dir": "/workspace/models/nemotron-nvfp4",
     "size_gb": 70,
+    "backbone_gb": 70,
     "disk_min_gb": 150,
     "floor_gb": 80,
     "nodes": 1,
@@ -54,6 +56,7 @@
     "allow_patterns": ["*Hy4-flash-IQ2_XXS*", "*.json", "*.jinja"],
     "dir": "/workspace/models/hy4-unc-gguf",
     "size_gb": 108,
+    "backbone_gb": 115,
     "disk_min_gb": 190,
     "floor_gb": 60,
     "nodes": 1,
@@ -62,26 +65,40 @@
   },
   "glm": {
     "repo": "huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF",
-    "allow_patterns": ["UD-Q2_K_XL/*", "*.json"],
+    "allow_patterns": ["UD-IQ2_XXS/*", "*.json"],
     "dir": "/workspace/models/glm53-q2xl",
     "size_gb": 102,
+    "backbone_gb": 102,
     "disk_min_gb": 180,
     "floor_gb": 100,
     "nodes": 1,
     "engine": "llama.cpp",
     "served_name": "glm-5.3-flash-unc",
-    "gguf_glob": "UD-Q2_K_XL/*-00001-of-*.gguf"
+    "gguf_glob": "UD-IQ2_XXS/*-00001-of-*.gguf"
   },
   "qwen4-gguf": {
     "repo": "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF",
-    "allow_patterns": ["*Q4_K_XL*", "*.json"],
+    "allow_patterns": ["UD-Q4_K_XL/*", "*.json"],
     "dir": "/workspace/models/qwen4-gguf",
-    "size_gb": 25,
+    "size_gb": 37,
+    "backbone_gb": 37,
     "disk_min_gb": 100,
     "floor_gb": 40,
     "nodes": 1,
     "engine": "llama.cpp",
-    "served_name": "qwen4-35b-a3b-ablit"
+    "served_name": "qwen4-35b-a3b-ablit",
+    "gguf_glob": "UD-Q4_K_XL/*-00001-of-*.gguf"
+  },
+  "fnext-gguf": {
+    "repo": "joesphan/Qwen3.8-Flash-Next-IQ3E-Q8D-MTP-GGUF-ABLITERATED",
+    "dir": "/workspace/models/fnext-gguf",
+    "size_gb": 86,
+    "backbone_gb": 86,
+    "disk_min_gb": 150,
+    "floor_gb": 48,
+    "nodes": 1,
+    "engine": "llama.cpp",
+    "served_name": "qwen3.8-flash-next-ablit"
   },
   "ds1017-staccs": {
     "repo": "staccs/DeepSeek-V4.1-Flash-1017-abliterated-dealignai-lecore-vq11cal-GGUF",
@@ -107,6 +124,7 @@
     "allow_patterns": ["UD-IQ1_S/*", "*.json"],
     "dir": "/workspace/models/glm53-full-iq1s",
     "size_gb": 217,
+    "backbone_gb": 217,
     "disk_min_gb": 300,
     "floor_gb": 95,
     "nodes": 2,
@@ -114,25 +132,54 @@
     "served_name": "glm-5.3-full-ablit",
     "gguf_glob": "UD-IQ1_S/*-00001-of-*.gguf"
   },
+  "ds1017-coder": {
+    "repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-GGUF",
+    "dir": "/workspace/models/ds1017-coder",
+    "size_gb": 184,
+    "backbone_gb": 72,
+    "disk_min_gb": 260,
+    "floor_gb": 40,
+    "nodes": 1,
+    "engine": "llama.cpp",
+    "served_name": "deepseek-v4.1-1017-coder",
+    "engram_shard_symlink": "DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-Coder-IQ2_XXS-00006-of-00006.gguf"
+  },
   "ds1017-abiray": {
     "repo": "Abiray/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-IQ2_XXS-GGUF",
     "dir": "/workspace/models/ds1017-abiray",
     "size_gb": 250,
+    "backbone_gb": 139,
     "disk_min_gb": 340,
     "floor_gb": 95,
     "nodes": 2,
     "engine": "llama.cpp-rpc",
-    "served_name": "deepseek-v4.1-1017-abiray"
+    "served_name": "deepseek-v4.1-1017-abiray",
+    "engram_shard_symlink": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00006-of-00006.gguf"
   },
   "ds1017-atomic": {
     "repo": "AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GGUF",
-    "allow_patterns": ["*3.58bpw-Q2_K*", "*engram*", "*Engram*", "*.json"],
+    "allow_patterns": ["DeepSeek-V4.1-Flash-1017-Uncensored-3.58bpw-Q2_K/*", "*.json"],
     "dir": "/workspace/models/ds1017-atomic",
     "size_gb": 335,
+    "backbone_gb": 200,
     "disk_min_gb": 420,
     "floor_gb": 95,
     "nodes": 2,
     "engine": "llama.cpp-rpc",
-    "served_name": "deepseek-v4.1-1017-atomic"
+    "served_name": "deepseek-v4.1-1017-atomic",
+    "gguf_glob": "DeepSeek-V4.1-Flash-1017-Uncensored-3.58bpw-Q2_K/*-00001-of-*.gguf"
+  },
+  "ds1017-orca": {
+    "repo": "ktobik/deepseek-v41-flash-1017-abliterated-gguf-public",
+    "allow_patterns": ["Mix-256G/*", "*.json"],
+    "dir": "/workspace/models/ds1017-orca",
+    "size_gb": 347,
+    "backbone_gb": 236,
+    "disk_min_gb": 430,
+    "floor_gb": 48,
+    "nodes": 1,
+    "engine": "llama.cpp",
+    "served_name": "deepseek-v4.1-1017-orca",
+    "gguf_glob": "Mix-256G/*-00001-of-*.gguf"
   }
 }

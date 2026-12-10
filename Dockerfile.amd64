@@ -1,0 +1,92 @@
+# Clean AMD64 GHCR image for ephemeral Lium.ai GPU pods (H100 / H200 / A100 / L40S / RTX 5090 / B200).
+# Preserves the base image's ENTRYPOINT and CMD so Lium's SSH key injection and sshd remain intact.
+FROM daturaai/pytorch:2.12.0-py3.12-cuda13.0.2-devel-ubuntu24.04-dind-lium1
+
+ARG LLAMA_CPP_REF=master
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    HF_XET_HIGH_PERFORMANCE=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    SPARK_IMAGE_FLAVOR=lium-amd64 \
+    PATH="/opt/spark/bin:${PATH}"
+
+# 1. System tools, Python venv tooling, and CUDA devel verification
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      aria2 ca-certificates cmake curl git jq libcurl4-openssl-dev \
+      libibverbs-dev librdmacm-dev ninja-build procps util-linux \
+      python3-venv python3-pip python3-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && export PATH="/usr/local/cuda/bin:${PATH}" \
+    && nvcc --version \
+    && (test -f /usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so \
+        || test -f /usr/local/cuda/lib64/stubs/libcuda.so \
+        || find -L /usr/local/cuda -name 'libcuda.so' | grep -q .)
+
+# 2. Official static Linux amd64 tailscale + tailscaled
+RUN TGZ="$(curl -fsSL "https://pkgs.tailscale.com/stable/?mode=json" | jq -r '.Tarballs.amd64')" \
+ && test -n "$TGZ" && test "$TGZ" != "null" \
+ && mkdir -p /tmp/ts \
+ && curl -fsSL "https://pkgs.tailscale.com/stable/${TGZ}" -o /tmp/ts/tailscale.tgz \
+ && tar -xzf /tmp/ts/tailscale.tgz -C /tmp/ts \
+ && install -m 0755 /tmp/ts/*/tailscale /usr/local/bin/tailscale \
+ && install -m 0755 /tmp/ts/*/tailscaled /usr/local/bin/tailscaled \
+ && rm -rf /tmp/ts* \
+ && tailscale version \
+ && tailscaled --version
+
+# 3. Build llama.cpp (with CUDA sm_80/86/89/120 + RPC server) into /opt/spark/engines/llama.cpp
+RUN mkdir -p /opt/spark/engines /opt/spark/serving /opt/spark/bin /opt/spark/venvs \
+ && export PATH="/usr/local/cuda/bin:${PATH}" \
+ && STUBS_DIR="" \
+ && for d in /usr/local/cuda/targets/x86_64-linux/lib/stubs /usr/local/cuda/lib64/stubs; do \
+      if [ -f "$d/libcuda.so" ]; then \
+        STUBS_DIR="$d"; \
+        break; \
+      fi; \
+    done \
+ && if [ -z "$STUBS_DIR" ]; then \
+      FOUND_LIBCUDA="$(find -L /usr/local/cuda -name 'libcuda.so' 2>/dev/null | head -n 1 || true)"; \
+      [ -n "$FOUND_LIBCUDA" ] && STUBS_DIR="$(dirname "$FOUND_LIBCUDA")"; \
+    fi \
+ && test -n "$STUBS_DIR" && test -f "$STUBS_DIR/libcuda.so" \
+ && CREATED_STUBS="" \
+ && if [ ! -e "$STUBS_DIR/libcuda.so.1" ]; then \
+      ln -sf libcuda.so "$STUBS_DIR/libcuda.so.1"; \
+      CREATED_STUBS="$CREATED_STUBS $STUBS_DIR/libcuda.so.1"; \
+    fi \
+ && if [ -f "$STUBS_DIR/libnvidia-ml.so" ] && [ ! -e "$STUBS_DIR/libnvidia-ml.so.1" ]; then \
+      ln -sf libnvidia-ml.so "$STUBS_DIR/libnvidia-ml.so.1"; \
+      CREATED_STUBS="$CREATED_STUBS $STUBS_DIR/libnvidia-ml.so.1"; \
+    fi \
+ && git clone --depth 1 --branch "$LLAMA_CPP_REF" https://github.com/ggml-org/llama.cpp /opt/spark/engines/llama.cpp \
+ && cmake -S /opt/spark/engines/llama.cpp -B /opt/spark/engines/llama.cpp/build -G Ninja \
+      -DGGML_CUDA=ON -DGGML_RPC=ON -DCMAKE_CUDA_ARCHITECTURES="80;86;89;120" \
+      -DGGML_NATIVE=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF \
+      -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined" \
+      -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build /opt/spark/engines/llama.cpp/build -j"$(nproc)" --target llama-server llama-cli ggml-rpc-server \
+ && if [ -n "$CREATED_STUBS" ]; then rm -f $CREATED_STUBS; fi \
+ && ln -sfn ggml-rpc-server /opt/spark/engines/llama.cpp/build/bin/rpc-server \
+ && rm -rf /opt/spark/engines/llama.cpp/.git \
+ && find /opt/spark/engines/llama.cpp/build -name '*.o' -delete
+
+# 4. Isolated vLLM + fast HuggingFace download stack inside /opt/spark/venvs/vllm
+RUN PY_SYS="/usr/bin/python3" \
+ && [ -x "$PY_SYS" ] || PY_SYS="python3" \
+ && "$PY_SYS" -m venv /opt/spark/venvs/vllm \
+ && /opt/spark/venvs/vllm/bin/pip install --no-cache-dir --upgrade pip \
+ && /opt/spark/venvs/vllm/bin/pip install --no-cache-dir vllm "huggingface_hub[hf_xet]" hf_transfer
+
+# 5. Dynamic linker configuration for CUDA & llama.cpp shared libraries
+RUN printf '%s\n' '/usr/local/cuda/lib64' > /etc/ld.so.conf.d/cuda-spark.conf \
+ && if [ -d /opt/spark/engines/llama.cpp/build/bin ]; then \
+      printf '%s\n' '/opt/spark/engines/llama.cpp/build/bin' >> /etc/ld.so.conf.d/cuda-spark.conf; \
+    fi \
+ && ldconfig
+
+# 6. Install Spark control plane & bootstrappers (do not override ENTRYPOINT/CMD)
+COPY serving/ /opt/spark/serving/
+COPY bin/bootstrap.sh /opt/spark/bin/bootstrap.sh
+COPY bin/lium-bootstrap.sh /opt/spark/bin/lium-bootstrap.sh
+
+RUN chmod 755 /opt/spark/bin/*.sh /opt/spark/serving/start /opt/spark/serving/spark-watchdog.sh

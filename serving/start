@@ -14,6 +14,7 @@ set -a
 set +a
 
 PY_BIN="/venv/main/bin/python"
+[ -x "$PY_BIN" ] || PY_BIN="/opt/spark/venvs/vllm/bin/python"
 [ -x "$PY_BIN" ] || PY_BIN="python3"
 
 if [ -f /workspace/evict.py ]; then
@@ -45,8 +46,30 @@ else
   CO_RES=0
 fi
 
+HOST_BIND="${SPARK_BIND_HOST:-127.0.0.1}"
+[ "$CO_RES" = "1" ] && HOST_BIND="127.0.0.1"
+
+ARCH="$(uname -m)"
+GPU_COUNT="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | wc -l | tr -d ' ' || true)"
+[ -n "$GPU_COUNT" ] && [ "$GPU_COUNT" -ge 1 ] 2>/dev/null || GPU_COUNT=1
+GPU0_VRAM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -dc '0-9' || true)"
+[ -n "$GPU0_VRAM_MIB" ] || GPU0_VRAM_MIB=0
+
 KEY="$(cat /workspace/.vllm_api_key)"
 [[ ${#KEY} -ge 16 ]]
+
+find_vllm_bin() {
+  for cand in \
+    "/opt/spark/venvs/vllm/bin/vllm" \
+    "/venv/main/bin/vllm" \
+    "$(command -v vllm 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 find_llama_bin() {
   local name="$1"
@@ -63,12 +86,35 @@ find_llama_bin() {
   return 1
 }
 
+llama_supports_fit() {
+  local bin="$1"
+  local help_out=""
+  help_out="$("$bin" --help 2>&1 || true)"
+  [[ "$help_out" == *"--fit"* ]]
+}
+
+ensure_engram_symlink() {
+  local dir="$1"
+  local s1="" sdir="" engram="" target=""
+  [ -d "$dir" ] || return 0
+  s1="$(find "$dir" -maxdepth 2 \( -type f -o -type l \) -name '*-00001-of-00006.gguf' 2>/dev/null | sort | head -n 1 || true)"
+  [ -n "$s1" ] || return 0
+  sdir="$(dirname "$s1")"
+  if [ -n "$(find -L "$sdir" -maxdepth 1 -type f -name '*-00006-of-00006.gguf' 2>/dev/null | head -n 1 || true)" ]; then
+    return 0
+  fi
+  engram="$(find "$sdir" -maxdepth 1 \( -type f -o -type l \) -iname '*engram*.gguf' 2>/dev/null | sort | head -n 1 || true)"
+  [ -n "$engram" ] || return 0
+  target="${s1%-00001-of-00006.gguf}-00006-of-00006.gguf"
+  ln -sfn "$(basename "$engram")" "$target"
+}
+
 find_first_gguf() {
   local dir="$1"
   local f=""
-  f="$(find "$dir" -maxdepth 3 -type f -name '*-00001-of-*.gguf' ! -iname '*engram*' 2>/dev/null | sort | head -n 1 || true)"
+  f="$(find "$dir" -maxdepth 3 \( -type f -o -type l \) -name '*-00001-of-*.gguf' ! -iname '*engram*' ! -iname '*mmproj*' 2>/dev/null | sort | head -n 1 || true)"
   if [ -z "$f" ]; then
-    f="$(find "$dir" -maxdepth 3 -type f -name '*.gguf' ! -iname '*engram*' ! -iname '*draft*' 2>/dev/null | sort | head -n 1 || true)"
+    f="$(find "$dir" -maxdepth 3 \( -type f -o -type l \) -name '*.gguf' ! -iname '*engram*' ! -iname '*draft*' ! -iname '*mmproj*' 2>/dev/null | sort | head -n 1 || true)"
   fi
   echo "$f"
 }
@@ -97,15 +143,38 @@ resolve_recipes_dir() {
 case "$MODEL" in
   qwen27)
     cd /workspace
-    source /venv/main/bin/activate
+    VLLM_BIN="$(find_vllm_bin)" || { echo "vllm binary not found" >&2; exit 3; }
+    VLLM_VENV_ACTIVATE="$(dirname "$VLLM_BIN")/activate"
+    [ -f "$VLLM_VENV_ACTIVATE" ] && source "$VLLM_VENV_ACTIVATE"
+    VLLM_PY="$(dirname "$VLLM_BIN")/python3"
+    [ -x "$VLLM_PY" ] || VLLM_PY="$(dirname "$VLLM_BIN")/python"
+    [ -x "$VLLM_PY" ] || VLLM_PY="$PY_BIN"
     export HF_HOME=/workspace/.hf_home HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
     export VLLM_CACHE_ROOT=/workspace/.vllm_cache TORCHINDUCTOR_CACHE_DIR=/workspace/.cache/torchinductor TRITON_CACHE_DIR=/workspace/.cache/triton
     export VLLM_API_KEY="$KEY"
-    UTIL="${QWEN27_UTIL:-0.45}"
-    [ "$CO_RES" = "1" ] && UTIL="${QWEN27_CO_UTIL:-0.22}"
-    exec /venv/main/bin/vllm serve /workspace/models/qwen38-27b-ablit-nvfp4 \
-      --served-model-name qwen3.8-27b-ablit --host 127.0.0.1 --port "$PORT" \
-      --load-format fastsafetensors \
+    LOAD_FMT_ARGS=()
+    TP_ARGS=()
+    if [ "$ARCH" = "x86_64" ]; then
+      if "$VLLM_PY" -c "import fastsafetensors" >/dev/null 2>&1; then
+        LOAD_FMT_ARGS=(--load-format fastsafetensors)
+      fi
+      UTIL="${QWEN27_UTIL:-${UTIL:-0.85}}"
+      [ "$CO_RES" = "1" ] && UTIL="${QWEN27_CO_UTIL:-0.40}"
+      if [ "$GPU0_VRAM_MIB" -ge 28000 ] 2>/dev/null; then
+        TP_SIZE=1
+      else
+        TP_SIZE="$GPU_COUNT"
+      fi
+      TP_ARGS=(--tensor-parallel-size "$TP_SIZE")
+    else
+      LOAD_FMT_ARGS=(--load-format fastsafetensors)
+      UTIL="${QWEN27_UTIL:-0.45}"
+      [ "$CO_RES" = "1" ] && UTIL="${QWEN27_CO_UTIL:-0.22}"
+    fi
+    exec "$VLLM_BIN" serve /workspace/models/qwen38-27b-ablit-nvfp4 \
+      --served-model-name qwen3.8-27b-ablit --host "$HOST_BIND" --port "$PORT" \
+      "${LOAD_FMT_ARGS[@]}" \
+      "${TP_ARGS[@]}" \
       --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8, 16]}' \
       --distributed-executor-backend mp --enable-sleep-mode \
       --max-model-len 131072 --kv-cache-dtype fp8 \
@@ -116,17 +185,36 @@ case "$MODEL" in
     ;;
   nemo)
     cd /workspace
-    source /venv/main/bin/activate
+    VLLM_BIN="$(find_vllm_bin)" || { echo "vllm binary not found" >&2; exit 3; }
+    VLLM_VENV_ACTIVATE="$(dirname "$VLLM_BIN")/activate"
+    [ -f "$VLLM_VENV_ACTIVATE" ] && source "$VLLM_VENV_ACTIVATE"
+    VLLM_PY="$(dirname "$VLLM_BIN")/python3"
+    [ -x "$VLLM_PY" ] || VLLM_PY="$(dirname "$VLLM_BIN")/python"
+    [ -x "$VLLM_PY" ] || VLLM_PY="$PY_BIN"
     export HF_HOME=/workspace/.hf_home HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
     export VLLM_CACHE_ROOT=/workspace/.vllm_cache TORCHINDUCTOR_CACHE_DIR=/workspace/.cache/torchinductor TRITON_CACHE_DIR=/workspace/.cache/triton
     export VLLM_API_KEY="$KEY"
     export VLLM_USE_FLASHINFER_MOE_FP4=1 VLLM_NVFP4_GEMM_BACKEND=marlin
-    UTIL="${NEMO_UTIL:-0.72}"
-    CTX="${NEMO_CTX:-131072}"
-    [ "$CO_RES" = "1" ] && UTIL="${NEMO_CO_UTIL:-0.60}" && CTX="${NEMO_CO_CTX:-32768}"
-    exec /venv/main/bin/vllm serve /workspace/models/nemotron-nvfp4 \
-      --served-model-name nemotron-3.5-super-vl --host 127.0.0.1 --port "$PORT" \
-      --load-format fastsafetensors \
+    LOAD_FMT_ARGS=()
+    TP_ARGS=()
+    if [ "$ARCH" = "x86_64" ]; then
+      if "$VLLM_PY" -c "import fastsafetensors" >/dev/null 2>&1; then
+        LOAD_FMT_ARGS=(--load-format fastsafetensors)
+      fi
+      UTIL="${NEMO_UTIL:-${UTIL:-0.85}}"
+      CTX="${NEMO_CTX:-131072}"
+      [ "$CO_RES" = "1" ] && UTIL="${NEMO_CO_UTIL:-0.60}" && CTX="${NEMO_CO_CTX:-32768}"
+      TP_ARGS=(--tensor-parallel-size "$GPU_COUNT")
+    else
+      LOAD_FMT_ARGS=(--load-format fastsafetensors)
+      UTIL="${NEMO_UTIL:-0.72}"
+      CTX="${NEMO_CTX:-131072}"
+      [ "$CO_RES" = "1" ] && UTIL="${NEMO_CO_UTIL:-0.60}" && CTX="${NEMO_CO_CTX:-32768}"
+    fi
+    exec "$VLLM_BIN" serve /workspace/models/nemotron-nvfp4 \
+      --served-model-name nemotron-3.5-super-vl --host "$HOST_BIND" --port "$PORT" \
+      "${LOAD_FMT_ARGS[@]}" \
+      "${TP_ARGS[@]}" \
       --compilation-config '{"cudagraph_capture_sizes": [1, 2, 4, 8, 16]}' \
       --distributed-executor-backend mp --enable-sleep-mode \
       --trust-remote-code --max-model-len "$CTX" \
@@ -180,12 +268,14 @@ case "$MODEL" in
     LLAMA_BIN="$(find_llama_bin llama-server)"
     MODEL_FILE="$(find_first_gguf /workspace/models/glm53-q2xl)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/glm53-q2xl" >&2; exit 3; }
+    FIT_ARGS=(-ngl 999)
+    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias glm-5.3-flash-unc \
-      --host 127.0.0.1 --port "$PORT" \
-      -ngl 99 -lm mmap -c 65536 -np 1 -b 2048 -ub 1024 \
+      --host "$HOST_BIND" --port "$PORT" \
+      "${FIT_ARGS[@]}" -lm mmap -c 65536 -np 1 -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -197,9 +287,24 @@ case "$MODEL" in
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias qwen4-35b-a3b-ablit \
-      --host 127.0.0.1 --port "$PORT" \
+      --host "$HOST_BIND" --port "$PORT" \
       -ngl 999 -lm mmap -c 65536 -np 4 -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      --api-key "$KEY"
+    ;;
+  fnext-gguf)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/fnext-gguf)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/fnext-gguf" >&2; exit 3; }
+    FIT_ARGS=(-ngl 999)
+    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias qwen3.8-flash-next-ablit \
+      --host "$HOST_BIND" --port "$PORT" \
+      "${FIT_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      -c "${SPARK_CTX:-65536}" -np "${SPARK_SLOTS:-2}" \
       --api-key "$KEY"
     ;;
   ds1017-staccs)
@@ -215,37 +320,77 @@ case "$MODEL" in
     MODEL_FILE="$(find_first_gguf /workspace/models/ds1017-staccs)"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/ds1017-staccs" >&2; exit 3; }
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
-    exec "$DS4_BIN" --model "$MODEL_FILE" --host 127.0.0.1 --port "$PORT" --api-key "$KEY"
+    exec "$DS4_BIN" --model "$MODEL_FILE" --host "$HOST_BIND" --port "$PORT" --api-key "$KEY"
     ;;
-  glm53-full|ds1017-abiray|ds1017-atomic)
+  ds1017-coder|ds1017-abiray|ds1017-atomic|ds1017-orca)
     LLAMA_BIN="$(find_llama_bin llama-server)"
-    if [ "$MODEL" = "glm53-full" ]; then
-      MDIR="/workspace/models/glm53-full-iq1s"
-      ALIAS="glm-5.3-full-ablit"
+    if [ "$MODEL" = "ds1017-coder" ]; then
+      MDIR="/workspace/models/ds1017-coder"
+      ALIAS="deepseek-v4.1-1017-coder"
     elif [ "$MODEL" = "ds1017-abiray" ]; then
       MDIR="/workspace/models/ds1017-abiray"
       ALIAS="deepseek-v4.1-1017-abiray"
-    else
+    elif [ "$MODEL" = "ds1017-atomic" ]; then
       MDIR="/workspace/models/ds1017-atomic"
       ALIAS="deepseek-v4.1-1017-atomic"
+    else
+      MDIR="/workspace/models/ds1017-orca"
+      ALIAS="deepseek-v4.1-1017-orca"
     fi
+    ensure_engram_symlink "$MDIR"
     MODEL_FILE="$(find_first_gguf "$MDIR")"
     [ -n "$MODEL_FILE" ] || { echo "No GGUF found in $MDIR" >&2; exit 3; }
     RPC_PEERS="${SPARK_RPC_PEERS:-}"
     if [ -z "$RPC_PEERS" ] && [ -f "$STATE_DIR/rpc_peers" ]; then
       RPC_PEERS="$(tr -d ' \n\r' < "$STATE_DIR/rpc_peers")"
     fi
-    RPC_ARGS=()
+    OFFLOAD_ARGS=(-ngl 999)
     if [ -n "$RPC_PEERS" ]; then
-      RPC_ARGS=(--rpc "$RPC_PEERS")
+      OFFLOAD_ARGS=(--rpc "$RPC_PEERS" -ngl 999)
+    elif llama_supports_fit "$LLAMA_BIN"; then
+      OFFLOAD_ARGS=(-ngl 999 --fit on)
+    fi
+    MMPROJ_ARGS=()
+    if [ "${SPARK_ENABLE_VISION:-0}" = "1" ]; then
+      MMPROJ_FILE="$(find "$MDIR" -maxdepth 3 \( -type f -o -type l \) -iname '*mmproj*.gguf' 2>/dev/null | sort | head -n 1 || true)"
+      if [ -n "$MMPROJ_FILE" ]; then
+        MMPROJ_ARGS=(--mmproj "$MMPROJ_FILE")
+      fi
     fi
     export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
     exec "$LLAMA_BIN" \
       --model "$MODEL_FILE" \
       --alias "$ALIAS" \
-      "${RPC_ARGS[@]}" \
-      --host 127.0.0.1 --port "$PORT" \
-      -ngl 999 -lm mmap -c 32768 -np 2 -b 2048 -ub 1024 \
+      "${OFFLOAD_ARGS[@]}" \
+      "${MMPROJ_ARGS[@]}" \
+      --host "$HOST_BIND" --port "$PORT" --api-key "$KEY" \
+      --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      -c "${SPARK_CTX:-32768}" -np "${SPARK_SLOTS:-1}" \
+      --reasoning-effort "${SPARK_REASONING_EFFORT:-low}"
+    ;;
+  glm53-full)
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MDIR="/workspace/models/glm53-full-iq1s"
+    ALIAS="glm-5.3-full-ablit"
+    MODEL_FILE="$(find_first_gguf "$MDIR")"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in $MDIR" >&2; exit 3; }
+    RPC_PEERS="${SPARK_RPC_PEERS:-}"
+    if [ -z "$RPC_PEERS" ] && [ -f "$STATE_DIR/rpc_peers" ]; then
+      RPC_PEERS="$(tr -d ' \n\r' < "$STATE_DIR/rpc_peers")"
+    fi
+    OFFLOAD_ARGS=(-ngl 999)
+    if [ -n "$RPC_PEERS" ]; then
+      OFFLOAD_ARGS=(--rpc "$RPC_PEERS" -ngl 999)
+    elif llama_supports_fit "$LLAMA_BIN"; then
+      OFFLOAD_ARGS=(-ngl 999 --fit on)
+    fi
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias "$ALIAS" \
+      "${OFFLOAD_ARGS[@]}" \
+      --host "$HOST_BIND" --port "$PORT" \
+      -lm mmap -c 32768 -np 2 -b 2048 -ub 1024 \
       --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
       --api-key "$KEY"
     ;;
@@ -256,10 +401,25 @@ case "$MODEL" in
     ;;
   hy4)
     MAYA_DIR="$(resolve_engine_dir maya)"
-    cd "$MAYA_DIR"
-    exec env KEY_FILE=/workspace/.vllm_api_key \
-      "$PY_BIN" -m serve.server --engine maya --config "$MAYA_DIR/hy4f-spark.json" \
-      --host 127.0.0.1 --port "$PORT"
+    if [ -d "$MAYA_DIR" ]; then
+      cd "$MAYA_DIR"
+      exec env KEY_FILE=/workspace/.vllm_api_key \
+        "$PY_BIN" -m serve.server --engine maya --config "$MAYA_DIR/hy4f-spark.json" \
+        --host "$HOST_BIND" --port "$PORT"
+    fi
+    LLAMA_BIN="$(find_llama_bin llama-server)"
+    MODEL_FILE="$(find_first_gguf /workspace/models/hy4-unc-gguf)"
+    [ -n "$MODEL_FILE" ] || { echo "No GGUF found in /workspace/models/hy4-unc-gguf" >&2; exit 3; }
+    FIT_ARGS=(-ngl 999)
+    llama_supports_fit "$LLAMA_BIN" && FIT_ARGS=(-ngl 999 --fit on)
+    export LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+    exec "$LLAMA_BIN" \
+      --model "$MODEL_FILE" \
+      --alias hy4-flash-unc \
+      --host "$HOST_BIND" --port "$PORT" \
+      "${FIT_ARGS[@]}" --jinja --flash-attn on -ctk q8_0 -ctv q8_0 -cb --slots \
+      -c "${SPARK_CTX:-65536}" -np "${SPARK_SLOTS:-1}" \
+      --api-key "$KEY"
     ;;
   *)
     echo "unknown model: $MODEL" >&2

@@ -3,6 +3,13 @@
 # Lives at /opt/spark/bin/bootstrap.sh so /workspace volume mounts never shadow it.
 set -euo pipefail
 
+mkdir -p /run
+exec 9>/run/spark-bootstrap.lock
+flock -n 9 || exit 0
+if [ -f /run/spark-bootstrap.done ]; then
+  exit 0
+fi
+
 STATE_DIR="/workspace/.spark-router-serving"
 mkdir -p /workspace/models /workspace/engines "$STATE_DIR" \
   /workspace/.hf_home /workspace/.vllm_cache \
@@ -101,6 +108,7 @@ if [ "${SPARK_RPC_ROLE:-}" = "worker" ]; then
   echo "rpc-worker" > "$STATE_DIR/model"
   rm -f "$STATE_DIR/drained"
   supervisorctl start spark-rpc-worker >/dev/null 2>&1 || true
+  touch /run/spark-bootstrap.done
   exit 0
 fi
 
@@ -120,3 +128,5 @@ if [ -n "${SPARK_BOOT_MODEL:-}" ]; then
     -d "$PAYLOAD" \
     http://127.0.0.1:18010/swap > "$STATE_DIR/autoboot.log" 2>&1 < /dev/null &
 fi
+
+touch /run/spark-bootstrap.done

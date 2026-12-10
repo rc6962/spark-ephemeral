@@ -1,17 +1,19 @@
-"""spark-swapd v4: hardened model pull, swap, co-residency, RPC & lifecycle API for DGX Spark."""
+"""spark-swapd v5: hardened model pull, swap, co-residency, RPC, direct/supervisor & cache API."""
 import json
 import os
+import shutil
+import signal
 import subprocess
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-from model_catalog import CO_PROFILES, FLOOR_GB, MODELS, SINGLE_VALID, VALID_MODELS, active_models_for
-from pull_model import is_model_complete, pull_model
 
 STATE_DIR = os.environ.get("SPARK_STATE_DIR", "/workspace/.spark-router-serving")
 KEY_FILE = os.environ.get("SPARK_KEY_FILE", "/workspace/.vllm_api_key")
+ENV_FILE = os.environ.get("SPARK_ENV_FILE", "/workspace/.env")
 PORT = int(os.environ.get("SPARK_SWAPD_PORT", "18010"))
+SWAPD_HOST = os.environ.get("SPARK_SWAPD_HOST", "127.0.0.1")
 HEALTH_URL = "http://127.0.0.1:18000/v1/models"
 SWAPPING_FILE = os.path.join(STATE_DIR, "swapping")
 DRAINED_FILE = os.path.join(STATE_DIR, "drained")
@@ -20,7 +22,47 @@ PULL_STATUS_FILE = os.path.join(STATE_DIR, "pull_status.json")
 LAST_ACTIVITY_FILE = os.path.join(STATE_DIR, "last_activity")
 RPC_PEERS_FILE = os.path.join(STATE_DIR, "rpc_peers")
 
+PID_FILES = {
+    "spark-router-model": os.path.join(STATE_DIR, "model.pid"),
+    "spark-router-model-2": os.path.join(STATE_DIR, "model2.pid"),
+    "spark-router-proxy": os.path.join(STATE_DIR, "proxy.pid"),
+    "spark-rpc-worker": os.path.join(STATE_DIR, "rpc-worker.pid"),
+}
+
+
+def load_dot_env(path=ENV_FILE):
+    """Load key=value pairs from /workspace/.env without overriding existing process env."""
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                    v = v[1:-1]
+                if k:
+                    os.environ.setdefault(k, v)
+    except OSError:
+        pass
+
+
+load_dot_env()
+
+from model_catalog import CO_PROFILES, FLOOR_GB, MODELS, SINGLE_VALID, VALID_MODELS, active_models_for  # noqa: E402
+from pull_model import is_model_complete, pull_model  # noqa: E402
+
 OP_LOCK = threading.Lock()
+DIRECT_LOCK = threading.Lock()
+DIRECT_PROCS = {}
 SWAP_TARGET = None
 PULL_THREAD = None
 PULL_TARGET = None
@@ -41,7 +83,7 @@ def sh(cmd, timeout=90):
 
 
 def python_bin():
-    for cand in ("/venv/main/bin/python", "/opt/sys-venv/bin/python", "python3"):
+    for cand in ("/venv/main/bin/python", "/opt/spark/venvs/vllm/bin/python", "/opt/sys-venv/bin/python", "python3"):
         if cand == "python3" or os.path.exists(cand):
             return cand
     return "python3"
@@ -50,8 +92,78 @@ def python_bin():
 PY_BIN = python_bin()
 
 
+def _here_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _start_script_path():
+    for cand in (
+        os.path.join(STATE_DIR, "start"),
+        "/workspace/.spark-router-serving/start",
+        os.path.join(_here_dir(), "start"),
+        "/opt/spark/serving/start",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return "/workspace/.spark-router-serving/start"
+
+
+def _proxy_script_path():
+    for cand in (
+        os.path.join(STATE_DIR, "spark-proxy.py"),
+        "/workspace/.spark-router-serving/spark-proxy.py",
+        os.path.join(_here_dir(), "spark-proxy.py"),
+        "/opt/spark/serving/spark-proxy.py",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return "/workspace/.spark-router-serving/spark-proxy.py"
+
+
+def get_process_manager():
+    pm = os.environ.get("SPARK_PROCESS_MANAGER", "").strip().lower()
+    if pm in ("supervisor", "supervisord"):
+        return "supervisor"
+    if pm == "direct":
+        return "direct"
+    try:
+        r = subprocess.run(
+            ["supervisorctl", "status", "spark-router-model"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        combined = f"{r.stdout}\n{r.stderr}".lower()
+        if any(
+            err in combined
+            for err in (
+                "no such process",
+                "refused connection",
+                "no such file",
+                "cannot connect",
+                "error:",
+                "not found",
+            )
+        ):
+            return "direct"
+        if any(
+            st in r.stdout
+            for st in ("RUNNING", "STOPPED", "STARTING", "EXITED", "BACKOFF", "FATAL")
+        ):
+            return "supervisor"
+    except Exception:
+        pass
+    return "direct"
+
+
 def evict_all():
-    evict_script = "/workspace/evict.py" if os.path.exists("/workspace/evict.py") else "/opt/spark/serving/evict.py"
+    evict_script = (
+        "/workspace/evict.py"
+        if os.path.exists("/workspace/evict.py")
+        else os.path.join(_here_dir(), "evict.py")
+    )
+    if not os.path.exists(evict_script):
+        evict_script = "/opt/spark/serving/evict.py"
     sh(f"{PY_BIN} {evict_script} /workspace/models >/dev/null 2>&1 || true", timeout=120)
 
 
@@ -96,19 +208,47 @@ def read_pull_status():
 
 
 def cuda_free_gb():
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            vals = []
+            for line in r.stdout.splitlines():
+                s = line.strip()
+                if s:
+                    vals.append(float(s))
+            if vals:
+                return round(sum(vals) / 1024.0, 2)
+    except Exception:
+        pass
+
     _, out, _ = sh(
         f"{PY_BIN} - <<'EOF'\n"
         "try:\n"
         "    import ctypes\n"
         "    c = ctypes.CDLL('libcuda.so.1')\n"
-        "    free = ctypes.c_size_t(); total = ctypes.c_size_t()\n"
-        "    c.cuInit(0)\n"
-        "    dev = ctypes.c_int()\n"
-        "    c.cuDeviceGet(ctypes.byref(dev), 0)\n"
-        "    ctx = ctypes.c_void_p()\n"
-        "    c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev)\n"
-        "    c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total))\n"
-        "    print(round(free.value / 2**30, 2))\n"
+        "    if c.cuInit(0) != 0:\n"
+        "        raise RuntimeError('cuInit failed')\n"
+        "    count = ctypes.c_int(0)\n"
+        "    if c.cuDeviceGetCount(ctypes.byref(count)) != 0 or count.value <= 0:\n"
+        "        raise RuntimeError('no devices')\n"
+        "    total_free = 0\n"
+        "    for idx in range(count.value):\n"
+        "        dev = ctypes.c_int()\n"
+        "        if c.cuDeviceGet(ctypes.byref(dev), idx) != 0:\n"
+        "            continue\n"
+        "        ctx = ctypes.c_void_p()\n"
+        "        if c.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) != 0:\n"
+        "            continue\n"
+        "        free = ctypes.c_size_t(); total = ctypes.c_size_t()\n"
+        "        if c.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total)) == 0:\n"
+        "            total_free += free.value\n"
+        "        c.cuCtxDestroy_v2(ctx)\n"
+        "    print(round(total_free / 2**30, 2))\n"
         "except Exception:\n"
         "    print(-1)\n"
         "EOF",
@@ -120,17 +260,123 @@ def cuda_free_gb():
         return -1.0
 
 
+def gpu_inventory():
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return []
+        gpus = []
+        for line in r.stdout.splitlines():
+            s = line.strip()
+            if not s or "," not in s:
+                continue
+            idx_str, rest = s.split(",", 1)
+            name, mem_tot, mem_free = rest.rsplit(",", 2)
+
+            def _num_mb(val):
+                try:
+                    return int(float(val.strip()))
+                except Exception:
+                    return None
+
+            gpus.append({
+                "index": int(idx_str.strip()),
+                "name": name.strip(),
+                "memory_total_mb": _num_mb(mem_tot),
+                "memory_free_mb": _num_mb(mem_free),
+            })
+        return gpus
+    except Exception:
+        return []
+
+
+def disk_free_gb():
+    target = "/workspace" if os.path.exists("/workspace") else "/"
+    try:
+        return round(shutil.disk_usage(target).free / (1024 ** 3), 2)
+    except OSError:
+        return -1.0
+
+
 def mem_info():
     _, out, _ = sh("free -g | sed -n 2p")
     parts = out.split()
-    if len(parts) < 7:
-        return {}
-    return {
-        "total_gb": int(parts[1]),
-        "used_gb": int(parts[2]),
-        "free_gb": int(parts[3]),
-        "avail_gb": int(parts[6]),
-    }
+    if len(parts) >= 7:
+        try:
+            return {
+                "total_gb": int(parts[1]),
+                "used_gb": int(parts[2]),
+                "free_gb": int(parts[3]),
+                "avail_gb": int(parts[6]),
+            }
+        except ValueError:
+            pass
+    try:
+        kv = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0].endswith(":"):
+                    kv[p[0][:-1]] = int(p[1])
+        total_kb = kv.get("MemTotal", 0)
+        free_kb = kv.get("MemFree", 0)
+        avail_kb = kv.get("MemAvailable", free_kb)
+        if total_kb:
+            return {
+                "total_gb": int(total_kb // (1024 * 1024)),
+                "used_gb": int(max(0, total_kb - avail_kb) // (1024 * 1024)),
+                "free_gb": int(free_kb // (1024 * 1024)),
+                "avail_gb": int(avail_kb // (1024 * 1024)),
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def tailscale_info():
+    try:
+        r = subprocess.run(
+            ["tailscale", "--socket=/var/run/tailscale/tailscaled.sock", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if r.returncode != 0 or not r.stdout.strip():
+            return None
+        data = json.loads(r.stdout)
+        if not isinstance(data, dict):
+            return None
+        self_node = data.get("Self") or {}
+        ips = self_node.get("TailscaleIPs") or data.get("TailscaleIPs") or []
+        ip = next((str(x) for x in ips if "." in str(x)), str(ips[0]) if ips else None)
+        hostname = self_node.get("HostName") or (self_node.get("DNSName") or "").rstrip(".") or None
+        backend_state = data.get("BackendState")
+
+        mode = os.environ.get("TAILSCALE_MODE", "").strip() or None
+        if not mode:
+            _, ts_ps, _ = sh("pgrep -fa tailscaled 2>/dev/null || true", timeout=2)
+            if "userspace-networking" in ts_ps:
+                mode = "userspace"
+            elif ts_ps:
+                mode = "kernel" if os.path.exists("/dev/net/tun") else "userspace"
+            elif isinstance(data.get("TUN"), bool):
+                mode = "kernel" if data.get("TUN") else "userspace"
+            else:
+                mode = "kernel" if os.path.exists("/dev/net/tun") else "userspace"
+
+        return {
+            "ip": ip,
+            "hostname": hostname,
+            "backend_state": backend_state,
+            "mode": mode,
+        }
+    except Exception:
+        return None
 
 
 def build_running():
@@ -153,6 +399,59 @@ def current_model():
         return "?"
 
 
+def _pid_alive(pid):
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat_path = f"/proc/{pid}/stat"
+    if os.path.exists(stat_path):
+        try:
+            content = open(stat_path, "r", encoding="utf-8").read()
+            rparen = content.rfind(")")
+            if rparen != -1:
+                state = content[rparen + 2:rparen + 3]
+                if state == "Z":
+                    return False
+        except OSError:
+            pass
+    return True
+
+
+def _read_pid_file(path):
+    try:
+        return int(open(path, "r", encoding="utf-8").read().strip())
+    except Exception:
+        return None
+
+
+def _write_pid_file(path, pid):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{pid}\n")
+    os.replace(tmp, path)
+
+
+def direct_status_map():
+    res = {}
+    with DIRECT_LOCK:
+        procs_snap = dict(DIRECT_PROCS)
+    for prog, pid_path in PID_FILES.items():
+        proc = procs_snap.get(prog)
+        if proc is not None:
+            res[prog] = "RUNNING" if proc.poll() is None else "EXITED"
+            continue
+        pid = _read_pid_file(pid_path)
+        if pid is not None:
+            res[prog] = "RUNNING" if _pid_alive(pid) else "EXITED"
+        else:
+            res[prog] = "STOPPED"
+    return res
+
+
 def supervisor_map():
     _, out, _ = sh(
         "supervisorctl status spark-router-model spark-router-model-2 spark-router-proxy spark-rpc-worker 2>/dev/null || true"
@@ -165,6 +464,38 @@ def supervisor_map():
     return res
 
 
+def process_status_map():
+    if get_process_manager() == "direct":
+        return direct_status_map()
+    return supervisor_map()
+
+
+def _launch_direct(prog_name, cmd, env, log_path, cwd):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if os.path.exists(log_path) and os.path.getsize(log_path) > 8 * 1024 * 1024:
+        try:
+            os.replace(log_path, log_path + ".1")
+        except OSError:
+            pass
+    with open(log_path, "ab") as log_f:
+        header = f"\n=== [{time.strftime('%Y-%m-%d %H:%M:%S')}] launching {prog_name} ===\n".encode("utf-8")
+        log_f.write(header)
+        log_f.flush()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    with DIRECT_LOCK:
+        DIRECT_PROCS[prog_name] = proc
+    if prog_name in PID_FILES:
+        _write_pid_file(PID_FILES[prog_name], proc.pid)
+    return proc
+
+
 def is_serving(m):
     if m in CO_PROFILES:
         return (
@@ -173,12 +504,75 @@ def is_serving(m):
             and probe_url("http://127.0.0.1:18002/v1/models")
         )
     if m == "rpc-worker":
-        return supervisor_map().get("spark-rpc-worker") == "RUNNING"
+        return process_status_map().get("spark-rpc-worker") == "RUNNING"
     return probe_url(HEALTH_URL)
 
 
 def stop_inference():
-    sh("supervisorctl stop spark-router-model spark-router-model-2 spark-router-proxy 2>/dev/null || true", timeout=100)
+    if get_process_manager() == "supervisor":
+        sh(
+            "supervisorctl stop spark-router-model spark-router-model-2 spark-router-proxy 2>/dev/null || true",
+            timeout=100,
+        )
+
+    targets = []
+    stop_progs = ("spark-router-model", "spark-router-model-2", "spark-router-proxy")
+    with DIRECT_LOCK:
+        for prog in stop_progs:
+            proc = DIRECT_PROCS.pop(prog, None)
+            pid = proc.pid if proc is not None else _read_pid_file(PID_FILES[prog])
+            if pid:
+                targets.append((prog, proc, pid))
+
+    for _, _, pid in targets:
+        try:
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    if targets:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            still_alive = False
+            for _, proc, pid in targets:
+                if proc is not None:
+                    if proc.poll() is None:
+                        still_alive = True
+                        break
+                elif _pid_alive(pid):
+                    still_alive = True
+                    break
+            if not still_alive:
+                break
+            time.sleep(0.25)
+
+        for _, proc, pid in targets:
+            alive = (proc.poll() is None) if proc is not None else _pid_alive(pid)
+            if alive:
+                try:
+                    pgid = os.getpgid(pid)
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            if proc is not None:
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+
+    for prog in stop_progs:
+        try:
+            os.remove(PID_FILES[prog])
+        except FileNotFoundError:
+            pass
+
     sh(
         "pkill -9 -f 'vllm serve|VLLM::EngineCore|VLLM::Worker|llama-server|tabbyAPI|serve\\.server|maya-hy4f|sglang|ds4|spark-proxy\\.py' 2>/dev/null || true",
         timeout=15,
@@ -235,6 +629,7 @@ def start_background_pull(model):
     if PULL_THREAD and PULL_THREAD.is_alive():
         return 409, {"error": "pull_in_progress", "target": PULL_TARGET}
 
+    load_dot_env()
     PULL_TARGET = model
 
     def _runner():
@@ -249,6 +644,39 @@ def start_background_pull(model):
     return 202, {"status": "pulling", "model": model}
 
 
+def supports_ram_offload(model):
+    return (
+        model.startswith("ds1017-")
+        or model.startswith("glm")
+        or model in ("hy4", "fnext-gguf")
+    )
+
+
+def evict_cached_model(model):
+    if model not in VALID_MODELS:
+        return 400, {"error": "invalid model", "valid": sorted(VALID_MODELS)}
+    entry = MODELS.get(model) or {}
+    mdir = entry.get("dir")
+    if not mdir:
+        return 400, {"error": f"model '{model}' has no cache directory"}
+    if not OP_LOCK.acquire(blocking=False):
+        return 409, {"error": "swap_in_progress", "target": SWAP_TARGET}
+    try:
+        if PULL_THREAD and PULL_THREAD.is_alive() and PULL_TARGET == model:
+            return 409, {"error": "pull_in_progress", "target": PULL_TARGET}
+        cur = current_model()
+        cur_dir = (MODELS.get(cur) or {}).get("dir")
+        if (model == cur or model in active_models_for(cur) or cur_dir == mdir) and is_serving(cur):
+            return 409, {"error": "model_currently_serving", "model": model}
+        if os.path.exists(mdir):
+            shutil.rmtree(mdir, ignore_errors=False)
+        return 200, {"status": "evicted", "model": model, "disk_free_gb": disk_free_gb()}
+    except OSError as e:
+        return 500, {"error": str(e), "model": model}
+    finally:
+        OP_LOCK.release()
+
+
 def do_swap(model, timeout_s=600, auto_pull=True, rpc_peers=None):
     global SWAP_TARGET
     if model not in VALID_MODELS:
@@ -261,6 +689,7 @@ def do_swap(model, timeout_s=600, auto_pull=True, rpc_peers=None):
     if not OP_LOCK.acquire(blocking=False):
         return 409, {"error": "swap_in_progress", "target": SWAP_TARGET}
 
+    load_dot_env()
     SWAP_TARGET = model
     write_swapping(model)
     try:
@@ -287,30 +716,65 @@ def do_swap(model, timeout_s=600, auto_pull=True, rpc_peers=None):
 
         free_gb = cuda_free_gb()
         need = FLOOR_GB.get(model, 60)
+        mem = mem_info()
         if free_gb >= 0 and free_gb < need:
-            return 507, {
-                "error": "insufficient CUDA memory for load",
-                "cuda_free_gb": free_gb,
-                "needed_gb": need,
-                "mem": mem_info(),
-                "hint": "leaked GPU memory? reboot or recreate instance",
-            }
+            avail_ram = float(mem.get("avail_gb", 0))
+            if supports_ram_offload(model) and (free_gb + avail_ram) >= need:
+                pass
+            else:
+                return 507, {
+                    "error": "insufficient CUDA memory for load",
+                    "cuda_free_gb": free_gb,
+                    "needed_gb": need,
+                    "mem": mem,
+                    "hint": "leaked GPU memory? reboot or recreate instance",
+                }
 
         tmp = MODEL_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(model + "\n")
         os.replace(tmp, MODEL_FILE)
 
-        if model in CO_PROFILES:
-            rc, out, err = sh("supervisorctl start spark-router-model spark-router-model-2 spark-router-proxy")
-            progs = ("spark-router-model", "spark-router-model-2", "spark-router-proxy")
+        pm = get_process_manager()
+        if pm == "direct":
+            start_script = _start_script_path()
+            work_dir = "/workspace" if os.path.isdir("/workspace") else _here_dir()
+            base_env = os.environ.copy()
+            try:
+                if model in CO_PROFILES:
+                    env1 = dict(base_env, SPARK_ROLE="primary", SPARK_PORT="18001")
+                    env2 = dict(base_env, SPARK_ROLE="secondary", SPARK_PORT="18002")
+                    envp = dict(
+                        base_env,
+                        SPARK_PROXY_PORT="18000",
+                        SPARK_BACKENDS="http://127.0.0.1:18001,http://127.0.0.1:18002",
+                    )
+                    _launch_direct("spark-router-model", [start_script], env1, os.path.join(STATE_DIR, "startup.log"), work_dir)
+                    _launch_direct("spark-router-model-2", [start_script], env2, os.path.join(STATE_DIR, "startup2.log"), work_dir)
+                    _launch_direct("spark-router-proxy", [PY_BIN, _proxy_script_path()], envp, os.path.join(STATE_DIR, "proxy.log"), STATE_DIR)
+                    progs = ("spark-router-model", "spark-router-model-2", "spark-router-proxy")
+                elif model == "rpc-worker":
+                    envw = dict(base_env, SPARK_MODEL="rpc-worker", SPARK_ROLE="worker")
+                    _launch_direct("spark-rpc-worker", [start_script], envw, os.path.join(STATE_DIR, "rpc-worker.log"), work_dir)
+                    progs = ("spark-rpc-worker",)
+                else:
+                    env1 = dict(base_env, SPARK_ROLE="primary", SPARK_PORT="18000")
+                    _launch_direct("spark-router-model", [start_script], env1, os.path.join(STATE_DIR, "startup.log"), work_dir)
+                    progs = ("spark-router-model",)
+            except Exception as e:
+                return 500, {"error": "direct process start failed", "detail": str(e), "model": model}
         else:
-            rc, out, err = sh("supervisorctl start spark-router-model")
-            progs = ("spark-router-model",)
+            if model in CO_PROFILES:
+                rc, out, err = sh("supervisorctl start spark-router-model spark-router-model-2 spark-router-proxy")
+                progs = ("spark-router-model", "spark-router-model-2", "spark-router-proxy")
+            else:
+                rc, out, err = sh("supervisorctl start spark-router-model")
+                progs = ("spark-router-model",)
 
-        if rc != 0:
-            return 500, {"error": "supervisor start failed", "detail": err or out, "model": model}
+            if rc != 0:
+                return 500, {"error": "supervisor start failed", "detail": err or out, "model": model}
 
+        dead_grace = 5 if pm == "direct" else 15
         t0 = time.time()
         while time.time() - t0 < timeout_s:
             if is_serving(model):
@@ -325,8 +789,8 @@ def do_swap(model, timeout_s=600, auto_pull=True, rpc_peers=None):
                     "cuda_free_gb": cuda_free_gb(),
                     "mem": mem_info(),
                 }
-            if time.time() - t0 > 15:
-                smap = supervisor_map()
+            if time.time() - t0 > dead_grace:
+                smap = process_status_map()
                 dead = [p for p in progs if smap.get(p) not in ("RUNNING", "STARTING")]
                 if dead:
                     _, tail1, _ = sh(f"tail -c 1200 {STATE_DIR}/startup.log 2>/dev/null || true")
@@ -370,7 +834,8 @@ class Handler(BaseHTTPRequestHandler):
         pull_active = bool(PULL_THREAD and PULL_THREAD.is_alive()) or (
             isinstance(pstat, dict) and pstat.get("state") == "pulling"
         )
-        if self.path == "/health":
+        path = self.path.split("?", 1)[0]
+        if path == "/health":
             return self._reply(200, {
                 "model": m,
                 "active_models": active_models_for(m),
@@ -383,12 +848,17 @@ class Handler(BaseHTTPRequestHandler):
                 "cuda_free_gb": cuda_free_gb(),
                 "mem": mem_info(),
                 "build_running": build_running(),
-                "supervisor": supervisor_map(),
+                "supervisor": process_status_map(),
+                "process_manager": get_process_manager(),
+                "cached_models": [mk for mk in sorted(SINGLE_VALID) if is_model_complete(mk)],
+                "disk_free_gb": disk_free_gb(),
+                "gpus": gpu_inventory(),
+                "tailscale": tailscale_info(),
                 "endpoint": "http://127.0.0.1:18000/v1",
                 "last_activity_ts": get_last_activity_ts(),
                 "rpc_peers": get_rpc_peers(),
             })
-        return self._reply(200, {"model": m, "supervisor": supervisor_map()})
+        return self._reply(200, {"model": m, "supervisor": process_status_map(), "process_manager": get_process_manager()})
 
     def do_POST(self):
         if not self._authed():
@@ -400,28 +870,43 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._reply(400, {"error": "invalid json"})
 
-        if self.path == "/drain":
+        path = self.path.split("?", 1)[0]
+        if path == "/drain":
             code, obj = drain()
             return self._reply(code, obj)
-        if self.path == "/activity":
+        if path == "/activity":
             touch_activity()
             return self._reply(200, {"status": "ok", "last_activity_ts": get_last_activity_ts()})
-        if self.path == "/pull":
+        if path == "/pull":
             model = body.get("model", "")
             if body.get("sync"):
                 if model not in VALID_MODELS:
                     return self._reply(400, {"error": "invalid model", "valid": sorted(VALID_MODELS)})
+                load_dot_env()
                 res = pull_model(model, force=bool(body.get("force", False)))
                 return self._reply(200, res)
             code, obj = start_background_pull(model)
             return self._reply(code, obj)
-        if self.path == "/swap":
+        if path == "/evict":
+            code, obj = evict_cached_model(body.get("model", ""))
+            return self._reply(code, obj)
+        if path == "/swap":
             code, obj = do_swap(
                 body.get("model", ""),
                 int(body.get("timeout_s", 600)),
                 auto_pull=bool(body.get("auto_pull", True)),
                 rpc_peers=body.get("rpc_peers"),
             )
+            return self._reply(code, obj)
+        return self._reply(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        if not self._authed():
+            return self._reply(401, {"error": "unauthorized"})
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/cache/"):
+            model = urllib.parse.unquote(path[len("/cache/"):]).strip("/")
+            code, obj = evict_cached_model(model)
             return self._reply(code, obj)
         return self._reply(404, {"error": "not found"})
 
@@ -432,4 +917,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     clear_swapping()
     touch_activity()
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    ThreadingHTTPServer((SWAPD_HOST, PORT), Handler).serve_forever()
